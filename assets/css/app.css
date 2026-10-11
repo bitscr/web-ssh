@@ -376,7 +376,7 @@ select option { background: var(--panel); color: var(--text); }
    旧版是 5 列 grid,而每行渲染 6 个子元素,导致第 6 个换行、文字错位。 */
 .ftp-list { padding: 4px 0; }
 .ftp-item {
-  display: flex; align-items: center; gap: 8px; min-width: 0;
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0;
   padding: 6px 8px; border-radius: 6px; cursor: default;
 }
 .ftp-item:hover { background: rgba(68,147,248,.08); }
@@ -387,10 +387,10 @@ select option { background: var(--panel); color: var(--text); }
 .ftp-item .ftp-item-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; color: var(--text); }
 .ftp-item .ftp-item-meta { display: flex; gap: 10px; font-size: 11px; color: var(--muted); white-space: nowrap; }
 .ftp-item .ftp-item-meta span { overflow: hidden; text-overflow: ellipsis; }
-.ftp-item .ftp-item-more { flex: 0 0 auto; display: flex; gap: 2px; opacity: 0; transition: opacity .12s; }
+.ftp-item .ftp-item-more { flex: 0 0 auto; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 2px; opacity: 0; transition: opacity .12s; }
 .ftp-item:hover .ftp-item-more,
 .ftp-item.selected .ftp-item-more { opacity: 1; }
-.ftp-item .ftp-item-more .btn { min-height: 26px; padding: 3px 7px; font-size: 13px; background: transparent; border-color: transparent; }
+.ftp-item .ftp-item-more .btn { min-height: 26px; padding: 3px 8px; font-size: 12px; background: transparent; border-color: transparent; }
 .ftp-item .ftp-item-more .btn:hover { background: rgba(255,255,255,.1); border-color: var(--border); }
 .ftp-item .ftp-item-more .btn:disabled { opacity: .35; cursor: not-allowed; }
 .ftp-empty { padding: 18px; text-align:center; color: var(--muted); font-size: 13px; }
@@ -398,14 +398,47 @@ select option { background: var(--panel); color: var(--text); }
 .ftp-create-row { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 6px; background: var(--accent-soft); margin: 2px 0; }
 .ftp-create-row input { flex: 1; min-width: 0; padding: 4px 6px; font-size: 13px; background: rgba(1,4,9,.7); border: 1px solid var(--accent); border-radius: 5px; color: var(--text); outline: none; }
 .ftp-rename-input { flex: 1; min-width: 0; padding: 3px 6px; font-size: 13px; background: rgba(1,4,9,.7); border: 1px solid var(--accent); border-radius: 5px; color: var(--text); outline: none; }
-.ftp-iconbar { display: flex; align-items: center; gap: 2px; padding: 5px 6px; border-bottom: 1px solid var(--border); }
-.ftp-iconbar .btn { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; min-height: 28px; padding: 0; font-size: 14px; background: transparent; border: 0; border-radius: 5px; color: var(--muted); }
-.ftp-iconbar .btn:hover { background: rgba(255,255,255,.08); color: var(--text); }
-.ftp-iconbar .btn:disabled { opacity: .35; cursor: not-allowed; }
-.ftp-iconbar .sep { width: 1px; height: 16px; margin: 0 4px; background: var(--border); }
-.ftp-iconbar .spacer { flex: 1; }
-.ftp-searchrow { display: flex; align-items: center; gap: 6px; padding: 5px 6px; border-bottom: 1px solid var(--border); }
+/* 顶栏文字操作栏:新布局的核心一条。窄面板下自动换行,不横向溢出。 */
+.ftp-actionbar {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 4px;
+  padding: 5px 0; border-top: 1px solid var(--hairline); border-bottom: 1px solid var(--hairline);
+  margin-bottom: 5px;
+}
+.ftp-actionbar .sep { width: 1px; height: 18px; margin: 0 2px; background: var(--border); flex: 0 0 auto; }
+/* 组内不拆行:换行只发生在组之间 */
+.ftp-actionbar .grp { display: inline-flex; align-items: center; gap: 4px; flex-wrap: nowrap; }
+.ftp-actionbar .btn.txt { white-space: nowrap; }
+/* 文字按钮(顶栏 + 行内统一):不再用无标签图标 */
+.btn.txt {
+  min-height: 28px; padding: 4px 8px; font-size: 12.5px;
+  background: transparent; border: 1px solid transparent; border-radius: 6px;
+  color: var(--text); cursor: pointer;
+}
+.btn.txt:hover:not(:disabled) { background: rgba(255,255,255,.08); border-color: var(--border); }
+.btn.txt:disabled { opacity: .35; cursor: not-allowed; }
+.btn.txt.danger:hover:not(:disabled) { background: rgba(248,81,73,.14); border-color: rgba(248,81,73,.5); color: #ff9c96; }
+/* 拖拽提示收成一行:拖拽对整个列表有效,不再占一大块空白 */
+.ftp-dropzone-line {
+  padding: 5px 8px; margin-bottom: 4px; border: 1px dashed var(--border); border-radius: 6px;
+  font-size: 11px; text-align: center; transition: border-color .15s, background .15s;
+}
+.ftp-dropzone-line.dragover { border-color: var(--accent); background: var(--accent-soft); }
+
+/* 窄侧栏(约 200px)下勾选框会挤爆这一行,允许换行比横向溢出好 */
+.ftp-searchrow { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 5px 6px; border-bottom: 1px solid var(--border); }
 .ftp-searchrow input { flex: 1; min-width: 0; padding: 5px 7px; font-size: 13px; background: rgba(1,4,9,.55); border: 1px solid var(--border); border-radius: 5px; color: var(--text); outline: none; }
+.ftp-search-opt { display: inline-flex; align-items: center; gap: 3px; font-size: 11px; color: var(--muted); white-space: nowrap; cursor: pointer; }
+.ftp-search-opt input { width: 13px; height: 13px; accent-color: var(--accent); cursor: pointer; }
+.ftp-search-status { padding: 6px 8px; font-size: 11px; }
+.ftp-search-result { border-bottom: 1px solid var(--border); max-height: 45%; display: flex; flex-direction: column; min-height: 0; background: rgba(1,4,9,.35); }
+.ftp-search-head { display: flex; align-items: center; gap: 8px; padding: 6px 8px; font-size: 11px; color: var(--text); }
+.ftp-search-head .spacer { flex: 1; }
+.ftp-search-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 0 4px 4px; }
+.ftp-search-hit { display: flex; flex-direction: column; gap: 1px; width: 100%; padding: 5px 6px; border: 0; border-radius: 5px; background: transparent; color: var(--text); text-align: left; cursor: pointer; }
+.ftp-search-hit:hover { background: var(--accent-soft); }
+.ftp-search-hit .name { font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ftp-search-hit .loc { font-size: 10px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ftp-search-hit .snip { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ftp-context .sep { height: 1px; margin: 4px 6px; background: var(--border); }
 .ftp-context button.danger { color: #f48771; }
 .ftp-context button:disabled { opacity: .4; cursor: default; }
@@ -416,6 +449,26 @@ select option { background: var(--panel); color: var(--text); }
 #ftp-dropzone.dragover { border-color: var(--accent); background: var(--accent-soft); color: var(--text); }
 .ftp-upload-progress { display: flex; align-items: center; gap: 8px; padding: 5px 0; font-size: 11px; color: var(--muted); }
 .ftp-upload-progress progress { width: 100px; accent-color: var(--accent); }
+/* 拖拽移动:目录行的落点高亮 + 框选选区条 */
+.ftp-item.drop-target { background: rgba(85,167,224,.18); box-shadow: inset 0 0 0 1px #55a7e0; border-radius: 6px; }
+.ftp-body { position: relative; }
+.ftp-marquee { position: absolute; left: 0; right: 0; background: rgba(68,147,248,.16); border: 1px solid rgba(68,147,248,.5); pointer-events: none; z-index: 2; }
+/* 终端选择器:顶栏「＋ 终端」列出已保存的机器 */
+.pick-list { max-height: 46vh; overflow-y: auto; margin: 4px 0 2px; display: flex; flex-direction: column; gap: 4px; }
+.pick-row {
+  display: flex; flex-direction: column; gap: 2px; width: 100%;
+  padding: 9px 10px; border: 1px solid var(--border); border-radius: 7px;
+  background: transparent; color: var(--text); text-align: left; cursor: pointer;
+}
+.pick-row:hover { background: var(--accent-soft); border-color: var(--accent); }
+.pick-row .pick-name { font-size: 13px; font-weight: 600; }
+.pick-row .pick-host { font-size: 11px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+/* 权限对话框字段行 */
+#ftp-attrs-screen .field { margin-bottom: 12px; }
+#ftp-attrs-screen .field label { display: block; margin-bottom: 5px; font-size: 12px; color: var(--muted); }
+#ftp-attrs-screen .field input { width: 100%; }
+#ftp-attrs-screen .hint { font-size: 11px; color: var(--muted); }
 .ftp-edit-screen { z-index: 120; }
 .ftp-edit-card {
   width: min(900px, 94vw) !important;
@@ -441,8 +494,32 @@ select option { background: var(--panel); color: var(--text); }
   white-space: nowrap;
 }
 .ftp-edit-meta { margin: 8px 0; color: var(--muted); font-size: 12px; }
+.ftp-edit-card .err-banner { margin: 10px 0 0; }
+.ftp-edit-card .footer { margin-top: 12px; }
+/* 行号槽与文本框并排。缺了 flex,槽是块级元素会挤到文本框上方;
+   行号槽缺 white-space:pre,换行会被折叠成空格,34 行行号渲染成 "1 2 3 ... 34" 一整行。 */
+.ftp-edit-wrap { flex: 1; min-height: 320px; display: flex; align-items: stretch; }
+/* 行号必须保留换行,且与 textarea 用同一套字号行高——行高不一致时
+   行号与正文会随滚动逐渐错位。宽度自适应位数,不参与伸缩。 */
+.ftp-edit-gutter {
+  flex: 0 0 auto;
+  box-sizing: border-box;
+  padding: 12px 8px 12px 12px;
+  overflow: hidden;
+  white-space: pre;
+  text-align: right;
+  color: var(--muted);
+  background: #0d1117;
+  border: 1px solid var(--border);
+  border-right: 0;
+  border-radius: 8px 0 0 8px;
+  font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  user-select: none;
+  -webkit-user-select: none;
+}
 .ftp-edit-content {
-  flex: 1;
+  flex: 1 1 auto;
+  min-width: 0;
   min-height: 320px;
   width: 100%;
   resize: none;
@@ -451,13 +528,11 @@ select option { background: var(--panel); color: var(--text); }
   color: var(--text);
   background: #0d1117;
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: 0 8px 8px 0;
   font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   tab-size: 2;
 }
 .ftp-edit-content:focus { border-color: var(--accent); box-shadow: none; }
-.ftp-edit-card .err-banner { margin: 10px 0 0; }
-.ftp-edit-card .footer { margin-top: 12px; }
 /* 嵌入式右侧面板:面板窄,元信息只留大小,操作区常显(触摸设备无 hover) */
 .sftp-pane .ftp-item .ftp-item-meta span:last-child { display: none; }
 .sftp-pane .ftp-item .ftp-item-more { opacity: 1; }
@@ -480,9 +555,48 @@ select option { background: var(--panel); color: var(--text); }
 }
 .ftp-embed { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 10px; overflow: hidden; }
 
+/* ---------- 命令板(终端左侧命令列表) ---------- */
+.cmd-pane {
+  flex: 0 0 260px; width: 260px; min-width: 0;
+  display: flex; flex-direction: column; height: 100%; overflow: hidden;
+  border-right: 1px solid var(--hairline);
+  background: rgba(13,17,23,.88);
+  backdrop-filter: blur(14px);
+}
+.cmd-pane-head {
+  flex: 0 0 auto; display: flex; align-items: center; gap: 6px;
+  padding: 8px 10px; border-bottom: 1px solid var(--border);
+}
+.cmd-pane-head h3 { margin: 0; font-size: 14px; font-weight: 650; }
+.cmd-pane-head .spacer { flex: 1; }
+.cmd-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 6px; }
+.cmd-empty { padding: 14px 10px; font-size: 12px; text-align: center; }
+.cmd-item {
+  border: 1px solid var(--border); border-radius: 8px;
+  background: rgba(255,255,255,.02); padding: 7px 8px; cursor: pointer;
+  display: flex; flex-direction: column; gap: 4px;
+}
+.cmd-item:hover { background: rgba(68,147,248,.08); border-color: var(--border-strong); }
+.cmd-name { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cmd-text {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px; color: var(--muted); white-space: pre-wrap; word-break: break-all;
+  max-height: 66px; overflow: hidden;
+}
+.cmd-acts { display: flex; gap: 4px; justify-content: flex-end; }
+.cmd-acts .btn { min-height: 24px; padding: 2px 7px; font-size: 12px; }
+
 /* ---------- 移动端适配 ---------- */
 @media (max-width: 640px) {
   .sftp-pane { flex: 1 1 auto; width: 100%; min-width: 0; max-width: none; }
+  /* 命令板在窄屏改为底部浮层:固定 260px 会把终端挤没。
+     base 的 height:100% 在 fixed 下等于 100vh,必须显式改回 auto。 */
+  .cmd-pane {
+    position: fixed; left: 0; right: 0; bottom: 0; top: auto;
+    width: 100% !important; height: auto; flex: 0 0 auto; max-height: 60vh;
+    border-right: 0; border-top: 1px solid var(--border-strong);
+    z-index: 90; box-shadow: 0 -12px 32px rgba(1,4,9,.6);
+  }
   body {
     background-attachment: scroll;
     font-size: 15px;
@@ -559,16 +673,9 @@ select option { background: var(--panel); color: var(--text); }
     border-right: none !important;
     padding: 12px !important;
   }
-  .ftp-headrow,
-  .ftp-row {
-    grid-template-columns: 28px 1fr auto;
-    padding: 6px 6px;
-    gap: 6px;
-  }
-  .ftp-headrow .h-time,
-  .ftp-row .ftp-time { display: none; } /* 隐藏修改时间列 */
-  .ftp-headrow .h-size,
-  .ftp-row .ftp-size { display: none; } /* 隐藏大小列 */
+  .ftp-headrow { display: none; } /* 两行式行不需要表头 */
+  .ftp-row { padding: 6px; gap: 6px; }
+  .ftp-item .ftp-item-meta { font-size: 10px; gap: 8px; }
   .ftp-toolbar { gap: 4px; }
   .ftp-toolbar .btn { padding: 5px 8px; font-size: 12px; }
   .ftp-body { min-height: 50vh; }
@@ -623,8 +730,10 @@ select option { background: var(--panel); color: var(--text); }
 .ftp-toolbar .btn { min-height: 38px !important; padding: 7px 13px !important; font-size: 14px !important; }
 .ftp-head, .ftp-embed-head { gap: 10px; }
 .ftp-pathrow { gap: 8px; }
-.ftp-row { min-height: 46px; padding: 7px 8px; }
-.ftp-actions { gap: 6px; flex-wrap: nowrap; }
+/* 旧版 .ftp-row 是 5 列 grid,而行内渲染 6 个子元素,第 6 个换行导致文字错位。
+   新版行结构是 .ftp-item(flex 两行式),这里只保留遗留选择器的兜底,避免旧 DOM 再撑破布局。 */
+.ftp-row { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 46px; padding: 7px 8px; }
+.ftp-actions { display: flex; gap: 6px; flex-wrap: nowrap; }
 .ftp-actions .btn { min-height: 32px !important; padding: 5px 9px !important; font-size: 12px !important; }
 .ftp-actions .ftp-action-icon { width: 32px; padding: 5px !important; }
 .ftp-btn-icon {
@@ -648,6 +757,7 @@ select option { background: var(--panel); color: var(--text); }
   .ftp-pathrow { flex: 0 0 auto; }
   .ftp-body { flex: 1 1 auto; min-height: 0; }
   .ftp-row { min-height: 52px; padding: 7px 6px; }
+  .ftp-item .ftp-item-more { opacity: 1; } /* 触摸设备没有 hover,操作区常显 */
   .ftp-actions { gap: 5px; overflow-x: auto; scrollbar-width: none; }
   .ftp-actions::-webkit-scrollbar { display: none; }
   .ftp-actions .btn { min-height: 40px !important; padding: 7px 9px !important; font-size: 12px !important; flex: 0 0 auto; }
