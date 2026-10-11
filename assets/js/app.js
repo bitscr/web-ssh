@@ -18,11 +18,12 @@
   var state = {
     view: 'home',          // home | term
     conns: loadConns(),    // [{id,name,host,port,user,authType,hasPass,savePass,keyName,privateKey,passphrase,command}]
-    active: null,          // {spec, token, fingerprint}
+    active: null,          // 当前工作台标签的 {spec, token, fingerprint}
     term: null,
     ws: null,
     fit: null,
-    ftp: null              // {token, cwd, entries} SFTP 文件管理器状态
+    tabs: [],              // {id,name,spec,conn,sess,term,fit,ws,search,monitorTimer}
+    ftp: null              // {token, cwd, entries, selected:Set(p), clip:{mode:'copy'|'cut', paths:[]}, dragDepth}
   };
 
   function parseApiResponse(res) {
@@ -88,8 +89,7 @@
 
   function renderHome() {
     state.view = 'home';
-    if (state.term) { try { state.term.dispose(); } catch (e) {} state.term = null; }
-    if (state.ws) { try { state.ws.close(); } catch (e) {} state.ws = null; }
+    closeAllTabs(); // 关闭全部终端标签(含 WS/term 释放)
     closeFtp(); // 回到首页时关闭文件管理器
 
     app.innerHTML =
@@ -711,60 +711,226 @@
 
   function openTerminal(spec, conn) {
     state.view = 'term';
-    if (state.ws) { try { state.ws.close(); } catch (e) {} state.ws = null; }
-    // 桌面宽屏 → 右侧常驻 SFTP 面板;移动端 → 顶栏文件按钮走弹窗
+    if (!el('wb-tabbar')) renderWorkbenchShell();
+    addTab(spec, conn || null);
+  }
+
+  // ---------- 工作台外壳 ----------
+  function renderWorkbenchShell() {
     var desktop = window.innerWidth >= 900;
-    // 顶栏:桌面隐藏"文件"按钮(右栏常驻),移动端保留
     var filesBtn = desktop ? '' :
       '<button class="btn" id="btn-files" title="SFTP 文件管理">📁 文件</button>';
 
     app.innerHTML =
       '<div class="topbar">' +
       '<button class="btn" id="btn-back">‹ 返回</button>' +
-      '<span class="conn-chip" id="chip">' + esc(spec.user) + '@' + esc(spec.host) + ':' + esc(spec.port || 22) + '</span>' +
-      filesBtn +
       '<span class="spacer"></span>' +
-      '<span id="status" class="muted" style="font-size:12px">连接中...</span>' +
-      '<button class="btn primary" id="btn-recon" style="display:none">重连</button>' +
+      '<button class="btn" id="btn-search" title="搜索回滚缓冲 (Ctrl+F)">🔍 搜索</button>' +
+      '<button class="btn" id="btn-newtab" title="新建终端标签">＋ 终端</button>' +
+      filesBtn +
+      '<button class="btn" id="btn-monitor" title="显示/隐藏资源条">📊 资源</button>' +
+      '<span id="status" class="muted" style="font-size:12px"></span>' +
       '</div>' +
+      '<div class="wb-search" id="wb-search" style="display:none">' +
+      '<input type="text" id="wb-search-input" placeholder="在回滚缓冲中搜索..." autocomplete="off" spellcheck="false">' +
+      '<button class="btn sm" id="wb-search-prev">上一个</button>' +
+      '<button class="btn sm" id="wb-search-next">下一个</button>' +
+      '<button class="btn sm" id="wb-search-close">✕</button>' +
+      '</div>' +
+      '<div class="wb-tabbar" id="wb-tabbar"></div>' +
+      '<div class="wb-resbar" id="wb-resbar" style="display:none"></div>' +
       '<div class="main term-main">' +
       '<div class="term-col">' +
-      '<div class="term-wrap"><div id="terminal"></div></div>' +
+      '<div class="term-hosts" id="term-hosts"></div>' +
       '<div class="term-statusbar"><span class="dot" id="dot"></span><span id="sbar">正在建立 SSH 会话...</span></div>' +
       '</div>' +
       (desktop ? '<div class="sftp-pane" id="sftp-pane"><div class="ftp-embed" id="ftp-embed"></div></div>' : '') +
       '</div>';
 
     el('btn-back').addEventListener('click', renderHome);
-    if (!desktop) {
-      el('btn-files').addEventListener('click', function () { openFileManager(spec, false); });
-    }
-    // 桌面端:SSH 会话建立的同时,右侧面板自动初始化 SFTP
-    if (desktop) { openFileManager(spec, true); }
+    el('btn-newtab').addEventListener('click', function () {
+      var t = activeTab();
+      if (t) addTab(t.spec, t.conn);
+    });
+    el('btn-search').addEventListener('click', toggleSearch);
+    el('btn-monitor').addEventListener('click', toggleMonitor);
+    if (!desktop) el('btn-files').addEventListener('click', function () {
+      var t = activeTab(); if (t) openFileManager(t.spec, false);
+    });
+    bindSearch();
+  }
 
-    // 建会话
+  var tabSeq = 0;
+
+  function activeTab() {
+    return state.tabs.find(function (t) { return t.id === state.activeTabId; }) || null;
+  }
+
+  function addTab(spec, conn) {
+    var id = 'tab' + (++tabSeq);
+    var tab = {
+      id: id,
+      name: (conn && conn.name) || spec.name || spec.host,
+      spec: spec, conn: conn || null,
+      term: null, fit: null, ws: null, search: null, sess: null,
+      monitorTimer: null, status: 'connecting'
+    };
+    state.tabs.push(tab);
+    var host = document.createElement('div');
+    host.className = 'term-host';
+    host.id = 'host-' + id;
+    host.style.display = 'none';
+    el('term-hosts').appendChild(host);
+    renderTabbar();
+    activateTab(id);
+    createSession(tab);
+    return tab;
+  }
+
+  function createSession(tab) {
     fetch('/api/session', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(spec)
+      body: JSON.stringify(tab.spec)
     }).then(parseApiResponse)
       .then(function (r) {
         if (!r.ok) throw new Error(r.j.error || '会话创建失败');
-        var sess = r.j;
-        // 首次连接拿到指纹,回存到 conn(后续自动强校验)
-        state.active = { spec: spec, token: sess.token, fingerprint: sess.fingerprint };
-        startTerminal(sess);
+        tab.sess = r.j;
+        tab.fingerprint = r.j.fingerprint;
+        tab.status = 'open';
+        startTerminal(tab);
       })
       .catch(function (err) {
-        setStatus('连接失败: ' + err.message, true);
-        el('btn-recon').style.display = '';
-        el('btn-recon').onclick = function () { openTerminal(spec, conn); };
+        tab.status = 'error';
+        if (tab.id === state.activeTabId) setStatus('连接失败: ' + err.message, true);
+        renderTabbar();
       });
   }
 
-  function startTerminal(sess) {
-    var termEl = el('terminal');
-    if (!termEl) return;
+  function activateTab(id) {
+    var tab = state.tabs.find(function (t) { return t.id === id; });
+    if (!tab) return;
+    state.activeTabId = id;
+    state.active = tab.sess
+      ? { spec: tab.spec, token: tab.sess.token, fingerprint: tab.fingerprint }
+      : { spec: tab.spec };
+    // 兼容旧引用:state.term/fit/ws 指向当前活动标签
+    state.term = tab.term; state.fit = tab.fit; state.ws = tab.ws;
+
+    state.tabs.forEach(function (t) {
+      var h = el('host-' + t.id);
+      if (h) h.style.display = (t.id === id) ? '' : 'none';
+    });
+    renderTabbar();
+    if (tab.status === 'error') setStatus('连接失败', true);
+    else if (tab.status === 'open') setStatus('已连接 ' + (tab.spec.host || ''), false);
+
+    if (tab.term) {
+      try { tab.fit.fit(); } catch (e) {}
+      tab.term.focus();
+      if (tab.ws && tab.ws.readyState === WebSocket.OPEN) {
+        tab.ws.send('r:' + tab.term.rows + ':' + tab.term.cols);
+      }
+    }
+    // 桌面端每次切标签都校准右侧面板:同一目标复用会话,换了目标自动重连
+    if (window.innerWidth >= 900) openFileManager(tab.spec, true);
+    refreshMonitor();
+  }
+
+  function renameTab(id) {
+    var tab = state.tabs.find(function (t) { return t.id === id; });
+    if (!tab) return;
+    var name = prompt('重命名标签:', tab.name);
+    if (name == null) return;
+    name = name.trim();
+    if (!name) return;
+    tab.name = name;
+    renderTabbar();
+  }
+
+  function closeTab(id) {
+    var idx = state.tabs.findIndex(function (t) { return t.id === id; });
+    if (idx < 0) return;
+    var tab = state.tabs[idx];
+    if (tab.monitorTimer) clearInterval(tab.monitorTimer);
+    if (tab.ws) { try { tab.ws.close(); } catch (e) {} }
+    if (tab.term) { try { tab.term.dispose(); } catch (e) {} }
+    state.tabs.splice(idx, 1);
+    var h = el('host-' + id); if (h) h.remove();
+
+    if (state.activeTabId === id) {
+      var next = state.tabs[idx] || state.tabs[idx - 1] || null;
+      if (next) { activateTab(next.id); return; }
+      renderHome();
+      return;
+    }
+    renderTabbar();
+  }
+
+  function closeAllTabs() {
+    state.tabs.slice().forEach(function (t) {
+      if (t.monitorTimer) clearInterval(t.monitorTimer);
+      if (t.ws) { try { t.ws.close(); } catch (e) {} }
+      if (t.term) { try { t.term.dispose(); } catch (e) {} }
+    });
+    state.tabs = [];
+    state.activeTabId = null;
+    state.term = null; state.fit = null; state.ws = null;
+  }
+
+  function renderTabbar() {
+    var bar = el('wb-tabbar'); if (!bar) return;
+    bar.innerHTML = state.tabs.map(function (t) {
+      var cls = 'wb-tab' + (t.id === state.activeTabId ? ' active' : '') + (t.status === 'error' ? ' err' : '');
+      return '<div class="' + cls + '" data-id="' + t.id + '" draggable="true" title="双击重命名,可拖拽排序">' +
+        '<span class="wb-tab-dot"></span>' +
+        '<span class="wb-tab-name">' + esc(t.name) + '</span>' +
+        '<button class="wb-tab-close" data-id="' + t.id + '" title="关闭">✕</button>' +
+        '</div>';
+    }).join('');
+    bar.querySelectorAll('.wb-tab').forEach(function (node) {
+      node.addEventListener('click', function (e) {
+        if (e.target.closest('.wb-tab-close')) return;
+        activateTab(node.dataset.id);
+      });
+      node.addEventListener('dblclick', function (e) {
+        if (e.target.closest('.wb-tab-close')) return;
+        renameTab(node.dataset.id);
+      });
+      // 拖拽排序
+      node.addEventListener('dragstart', function (e) {
+        dragTabId = node.dataset.id;
+        if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
+      });
+      node.addEventListener('dragover', function (e) {
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+      });
+      node.addEventListener('drop', function (e) {
+        e.preventDefault();
+        reorderTab(dragTabId, node.dataset.id);
+      });
+    });
+    bar.querySelectorAll('.wb-tab-close').forEach(function (b) {
+      b.addEventListener('click', function (e) { e.stopPropagation(); closeTab(b.dataset.id); });
+    });
+  }
+
+  var dragTabId = null;
+
+  function reorderTab(fromId, toId) {
+    if (!fromId || !toId || fromId === toId) return;
+    var from = state.tabs.findIndex(function (t) { return t.id === fromId; });
+    var to = state.tabs.findIndex(function (t) { return t.id === toId; });
+    if (from < 0 || to < 0) return;
+    var moved = state.tabs.splice(from, 1)[0];
+    state.tabs.splice(to, 0, moved);
+    renderTabbar();
+  }
+
+  function startTerminal(tab) {
+    var host = el('host-' + tab.id);
+    if (!host) return;
 
     var term = new Terminal({
       cursorBlink: true,
@@ -781,35 +947,36 @@
     });
     var fit = new FitAddon.FitAddon();
     term.loadAddon(fit);
-    term.open(termEl);
-    fit.fit();
-    term.focus();
-    state.term = term;
-    state.fit = fit;
+    // 搜索附件:回滚缓冲里查关键字
+    if (window.SearchAddon && window.SearchAddon.SearchAddon) {
+      var sa = new window.SearchAddon.SearchAddon();
+      term.loadAddon(sa);
+      tab.search = sa;
+    }
+    term.open(host);
+    tab.term = term; tab.fit = fit;
+    if (tab.id === state.activeTabId) { try { fit.fit(); } catch (e) {} term.focus(); }
 
     // WS 地址
     var proto = location.protocol === 'https:' ? 'wss' : 'ws';
-    var ws = new WebSocket(proto + '://' + location.host + '/ws/term?token=' + encodeURIComponent(sess.token));
-    state.ws = ws;
+    var ws = new WebSocket(proto + '://' + location.host + '/ws/term?token=' + encodeURIComponent(tab.sess.token));
+    tab.ws = ws;
 
-    // 应用层心跳:每 20s 发一个文本帧,防止浏览器后台标签页/节能模式
-    // 暂停 Pong(或反向代理吞掉 WS 控制帧)导致服务端误判断线。
+    // 应用层心跳:每 20s 发一个文本帧,防止后台标签页/反向代理吞掉 WS 控制帧误判断线。
     var hbTimer = setInterval(function () {
       if (ws.readyState === WebSocket.OPEN) ws.send('ping');
     }, 20000);
     ws.addEventListener('close', function () { clearInterval(hbTimer); });
 
     ws.onopen = function () {
-      setStatus('已连接 ' + sess.host, false);
-      var r = term.rows, c = term.cols;
-      ws.send('r:' + r + ':' + c);
-      // 初始命令
-      if (state.active.spec.command) {
-        setTimeout(function () { ws.send(state.active.spec.command + '\r'); }, 800);
+      tab.status = 'open';
+      if (tab.id === state.activeTabId) setStatus('已连接 ' + tab.sess.host, false);
+      ws.send('r:' + term.rows + ':' + term.cols);
+      if (tab.spec.command) {
+        setTimeout(function () { if (ws.readyState === WebSocket.OPEN) ws.send(tab.spec.command + '\r'); }, 800);
       }
     };
     ws.onmessage = function (ev) {
-      // 服务端心跳是 WebSocket 协议级 ping,这里收到的都是终端输出
       if (typeof ev.data === 'string' || ev.data instanceof Blob) {
         var data = ev.data;
         if (data instanceof Blob) {
@@ -820,16 +987,19 @@
       }
     };
     ws.onclose = function () {
-      setStatus('连接已断开', true);
-      el('btn-recon').style.display = '';
-      el('btn-recon').onclick = function () { openTerminal(state.active.spec, connFor(state.active.spec)); };
+      tab.status = 'closed';
+      if (tab.id === state.activeTabId) setStatus('连接已断开', true);
+      renderTabbar();
     };
-    ws.onerror = function () { setStatus('WebSocket 错误', true); };
+    ws.onerror = function () {
+      if (tab.id === state.activeTabId) setStatus('WebSocket 错误', true);
+    };
 
-    // 保留浏览器刷新快捷键，避免 xterm 将 F5 转成终端输入。
-    term.attachCustomKeyEventHandler(function (ev) {
-      if (ev.type === 'keydown' && ev.key === 'F5') return false;
-      return true;
+    attachClipboardHandlers(tab);
+    // 右键:有选中→复制,无选中→粘贴
+    host.addEventListener('contextmenu', function (ev) {
+      ev.preventDefault();
+      if (term.hasSelection()) copySelection(tab); else pasteClipboard(tab);
     });
 
     // 输入 → WS
@@ -837,15 +1007,197 @@
       if (ws.readyState === WebSocket.OPEN) ws.send(data);
     });
 
-    // 尺寸同步
-    window.addEventListener('resize', fitTerm);
-    function fitTerm() {
+    // 尺寸同步(仅当前标签)
+    tab.fitHandler = function () {
+      if (tab.id !== state.activeTabId) return;
       try { fit.fit(); } catch (e) {}
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send('r:' + term.rows + ':' + term.cols);
-      }
+      if (ws.readyState === WebSocket.OPEN) ws.send('r:' + term.rows + ':' + term.cols);
+    };
+    window.addEventListener('resize', tab.fitHandler);
+    tab.fitHandler();
+  }
+
+  // ---------- 终端剪贴板 ----------
+  // Ctrl+C:有选中→复制(不发 SIGINT);无选中→交给 xterm 发中断。Ctrl+Alt+C 强制复制。
+  // Ctrl+V / Ctrl+Shift+V / Ctrl+Alt+V:粘贴。右键:同上,按有无选中分流。
+  function copySelection(tab) {
+    var sel = tab.term && tab.term.getSelection();
+    if (!sel) return false;
+    var done = function () {
+      // 复制后清选区并回焦,避免选区残留把下一次 Ctrl+C 继续当复制
+      try { tab.term.clearSelection(); tab.term.focus(); } catch (e) {}
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(sel).then(done).catch(function () { legacyCopy(sel); done(); });
+    } else {
+      legacyCopy(sel);
+      done();
     }
-    fitTerm();
+    return true;
+  }
+
+  function legacyCopy(text) {
+    try {
+      var ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+      return true;
+    } catch (e) { return false; }
+  }
+
+  // 写入终端。粘贴内容按 komari 的做法归一化成 CR:xterm 里 LF 不会回车,
+  // 多行粘贴会变成阶梯状;浏览器剪贴板里通常是 \n 或 \r\n。
+  function sendPaste(tab, text) {
+    if (!text) return;
+    var norm = text.replace(/\r?\n/g, '\r');
+    if (tab.ws && tab.ws.readyState === WebSocket.OPEN) tab.ws.send(norm);
+  }
+
+  function pasteClipboard(tab) {
+    if (!navigator.clipboard || !navigator.clipboard.readText) {
+      showPasteHint(tab);
+      return;
+    }
+    navigator.clipboard.readText().then(function (text) {
+      try { tab.term.clearSelection(); tab.term.focus(); } catch (e) {}
+      sendPaste(tab, text);
+    }).catch(function () {
+      // 非 HTTPS / 未授权:readText 会被直接拒绝。给出可操作的提示,不做静默失败。
+      showPasteHint(tab);
+    });
+  }
+
+  // 剪贴板读不到时的提示:告诉用户窗口内 Ctrl+Shift+V 也不行,需在终端里
+  // 用鼠标右键或直接在本地粘贴。提示挂在状态栏,3 秒后恢复。
+  function showPasteHint(tab) {
+    if (tab.id !== state.activeTabId) return;
+    setStatus('浏览器拒绝了剪贴板读取(需 HTTPS 或授权),可改用右键菜单或本地粘贴', true);
+    setTimeout(function () {
+      if (tab.id === state.activeTabId) setStatus('已连接', false);
+    }, 3000);
+  }
+
+  function attachClipboardHandlers(tab) {
+    tab.term.attachCustomKeyEventHandler(function (ev) {
+      if (ev.type !== 'keydown') return true;
+      // 保留浏览器刷新快捷键,避免 xterm 将 F5 转成终端输入。
+      if (ev.key === 'F5') return false;
+      var mod = ev.ctrlKey || ev.metaKey;
+      if (mod && (ev.key === 'c' || ev.key === 'C')) {
+        // komari 语义:Ctrl+C 有选中复制,无选中发 SIGINT;Ctrl+Alt+C 强制复制当前选区。
+        if (tab.term.hasSelection() || ev.altKey) { copySelection(tab); return false; }
+        return true; // 无选中且非强制复制:让 xterm 发 Ctrl+C/SIGINT
+      }
+      if (mod && (ev.key === 'v' || ev.key === 'V')) {
+        // Ctrl+V/Ctrl+Shift+V/ Ctrl+Alt+V 都走统一粘贴,避免浏览器默认事件重复注入。
+        pasteClipboard(tab); return false;
+      }
+      if (mod && (ev.key === 'f' || ev.key === 'F')) { toggleSearch(); return false; }
+      return true;
+    });
+  }
+
+  // ---------- 终端搜索 ----------
+  function toggleSearch() {
+    var box = el('wb-search'); if (!box) return;
+    var show = box.style.display === 'none';
+    box.style.display = show ? 'flex' : 'none';
+    if (show) {
+      var i = el('wb-search-input'); if (i) { i.focus(); i.select(); }
+    } else {
+      var t = activeTab(); if (t && t.term) t.term.focus();
+    }
+  }
+
+  function bindSearch() {
+    var input = el('wb-search-input'); if (!input) return;
+    function find(prev) {
+      var t = activeTab(); if (!t || !t.search) return;
+      var q = input.value; if (!q) return;
+      if (prev) t.search.findPrevious(q); else t.search.findNext(q);
+    }
+    input.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') { e.preventDefault(); find(e.shiftKey); }
+      else if (e.key === 'Escape') toggleSearch();
+    });
+    el('wb-search-next').addEventListener('click', function () { find(false); });
+    el('wb-search-prev').addEventListener('click', function () { find(true); });
+    el('wb-search-close').addEventListener('click', toggleSearch);
+  }
+
+  // ---------- 远端资源条 ----------
+  function toggleMonitor() {
+    var bar = el('wb-resbar'); if (!bar) return;
+    var show = bar.style.display === 'none';
+    bar.style.display = show ? '' : 'none';
+    if (show) refreshMonitor(); else stopMonitor();
+  }
+
+  function stopMonitor() {
+    var t = activeTab();
+    if (t && t.monitorTimer) { clearInterval(t.monitorTimer); t.monitorTimer = null; }
+  }
+
+  // 只给当前活动标签挂轮询,切标签时由 activateTab 重挂。
+  function refreshMonitor() {
+    stopMonitor();
+    var bar = el('wb-resbar'); if (!bar || bar.style.display === 'none') return;
+    var t = activeTab(); if (!t) return;
+    if (!state.ftp || !state.ftp.token) {
+      bar.innerHTML = '<span class="muted">资源监控需要右侧 SFTP 面板连接</span>';
+      return;
+    }
+    sampleMonitor(bar);
+    t.monitorTimer = setInterval(function () { sampleMonitor(bar); }, 2000);
+  }
+
+  function sampleMonitor(bar) {
+    var t = activeTab();
+    if (!t || !state.ftp || !state.ftp.token) return;
+    fetch('/api/sftp/monitor?token=' + encodeURIComponent(state.ftp.token))
+      .then(function (res) {
+        return res.text().then(function (tx) {
+          try { return JSON.parse(tx); } catch (e) { return { error: '监控返回异常' }; }
+        });
+      })
+      .then(function (j) {
+        if (!j || j.error) { bar.innerHTML = '<span class="muted">' + esc((j && j.error) || '监控不可用') + '</span>'; return; }
+        bar.innerHTML = resBarHtml(j);
+      })
+      .catch(function () { /* 网络抖动忽略,下个周期重试 */ });
+  }
+
+  function resBarHtml(j) {
+    function meter(label, pct, extra) {
+      var p = Math.max(0, Math.min(100, Number(pct) || 0));
+      var cls = p >= 90 ? ' hi' : (p >= 70 ? ' mid' : '');
+      return '<span class="res-item"><span class="res-label">' + label + '</span>' +
+        '<span class="res-track"><span class="res-fill' + cls + '" style="width:' + p.toFixed(0) + '%"></span></span>' +
+        '<span class="res-val">' + p.toFixed(0) + '%' + (extra ? ' (' + extra + ')' : '') + '</span></span>';
+    }
+    return meter('CPU', j.cpuPercent, (j.cpuCount || 0) + ' 核') +
+      meter('内存', j.memPercent, fmtSize(j.memUsed) + '/' + fmtSize(j.memTotal)) +
+      meter('磁盘', j.diskPercent, fmtSize(j.diskUsed) + '/' + fmtSize(j.diskTotal)) +
+      '<span class="res-item"><span class="res-label">负载</span><span class="res-val">' +
+      (Number(j.load1) || 0).toFixed(2) + ' ' + (Number(j.load5) || 0).toFixed(2) + ' ' + (Number(j.load15) || 0).toFixed(2) +
+      '</span></span>' +
+      '<span class="res-item"><span class="res-label">网络</span><span class="res-val">↓' +
+      fmtSize(j.rxPerSec) + '/s ↑' + fmtSize(j.txPerSec) + '/s</span></span>' +
+      '<span class="res-item"><span class="res-label">运行</span><span class="res-val">' + fmtUptime(j.uptimeSec) + '</span></span>';
+  }
+
+  function fmtUptime(sec) {
+    var s = Math.floor(Number(sec) || 0);
+    if (s <= 0) return '-';
+    var d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
+    if (d > 0) return d + '天' + h + '小时';
+    if (h > 0) return h + '小时' + m + '分';
+    return m + '分';
   }
 
   function connFor(spec) {
@@ -861,13 +1213,19 @@
   }
 
   // ---------- SFTP 文件管理器 ----------
-  // embedded=true:渲染进右侧面板(桌面);false:全屏弹窗(移动端)
+  // embedded=true:渲染进右侧面板(桌面);false:全屏弹窗(移动端)。
+  // 同一目标(user@host:port)复用已有 SFTP 会话;换了目标就重连,
+  // 旧会话不在前端强杀,由服务端空闲回收器(30 分钟无操作)兜底关闭。
   function openFileManager(spec, embedded) {
     embedded = embedded || false;
-    // 已建立过会话就复用
-    if (state.ftp && state.ftp.token) {
-      renderFtp();
+    var key = ftpSpecKey(spec);
+    if (state.ftp && state.ftp.token && state.ftp.specKey === key && el('ftp-body')) {
+      // 面板已打开且连的就是这个目标:无需重建
       return;
+    }
+    if (!state.ftp || state.ftp.specKey !== key) {
+      // 目标不同(或首次):丢弃旧引用,下面走重连
+      state.ftp = null;
     }
 
     // 渲染容器:桌面右侧面板 / 移动弹窗
@@ -884,10 +1242,14 @@
         '<div class="ftp-toolbar">' +
         '<button class="btn sm" id="ftp-up">返回上一级</button>' +
         '<button class="btn sm" id="ftp-newdir">+ 目录</button>' +
+        '<button class="btn sm" id="ftp-mkfile">+ 文件</button>' +
+        '<button class="btn sm" id="ftp-paste">📋 粘贴</button>' +
         '<button class="btn sm primary" id="ftp-upload">⬆ 上传</button>' +
         '<span class="spacer"></span>' +
         '<input type="file" id="ftp-fileinput" style="display:none" multiple>' +
         '</div>' +
+        '<div class="ftp-toolbar" id="ftp-dropzone"><span class="muted ftp-drop-hint">拖拽文件到此处上传</span></div>' +
+        '<div id="ftp-uploads" class="ftp-uploads"></div>' +
         '<div class="ftp-pathrow"><span class="muted">路径</span>' +
         '<input type="text" id="ftp-path" class="ftp-path-input" spellcheck="false" autocomplete="off" placeholder="/">' +
         '</div>' +
@@ -904,10 +1266,14 @@
         '<button class="btn sm" id="ftp-up">返回上一级</button>' +
         '<button class="btn sm" id="ftp-refresh">⟳ 刷新</button>' +
         '<button class="btn sm" id="ftp-newdir">+ 新建目录</button>' +
+        '<button class="btn sm" id="ftp-mkfile">+ 文件</button>' +
+        '<button class="btn sm" id="ftp-paste">📋 粘贴</button>' +
         '<button class="btn sm primary" id="ftp-upload">⬆ 上传</button>' +
         '<span class="spacer"></span>' +
         '<input type="file" id="ftp-fileinput" style="display:none" multiple>' +
         '</div>' +
+        '<div class="ftp-toolbar" id="ftp-dropzone"><span class="muted ftp-drop-hint">拖拽文件到此处上传</span></div>' +
+        '<div id="ftp-uploads" class="ftp-uploads"></div>' +
         '<div class="ftp-pathrow"><span class="muted">路径</span>' +
         '<input type="text" id="ftp-path" class="ftp-path-input" spellcheck="false" autocomplete="off" placeholder="/">' +
         '</div>' +
@@ -921,6 +1287,7 @@
 
     // 事件绑定(两模式共用选择器)
     var refreshBtn = el('ftp-refresh'), upBtn = el('ftp-up'), newdirBtn = el('ftp-newdir'),
+      mkfileBtn = el('ftp-mkfile'), pasteBtn = el('ftp-paste'),
       uploadBtn = el('ftp-upload'), fileInput = el('ftp-fileinput'), closeBtn = el('ftp-close'),
       pathInput = el('ftp-path');
     if (refreshBtn) refreshBtn.addEventListener('click', function () { ftpList(state.ftp && state.ftp.cwd); });
@@ -938,6 +1305,9 @@
         .then(function () { ftpList(state.ftp.cwd); })
         .catch(function (err) { showFtpErr(err.message); });
     });
+    if (mkfileBtn) mkfileBtn.addEventListener('click', function () { ftpMkfile(); });
+    if (pasteBtn) pasteBtn.addEventListener('click', function () { ftpPaste(); });
+    bindFtpDropzone(el('ftp-dropzone'));
     if (uploadBtn) uploadBtn.addEventListener('click', function () { fileInput.click(); });
     if (fileInput) fileInput.addEventListener('change', function (e) {
       var files = e.target.files;
@@ -945,7 +1315,7 @@
       ftpUploadFiles(files);
       e.target.value = '';
     });
-    if (closeBtn) closeBtn.addEventListener('click', closeFtp);
+    if (closeBtn) closeBtn.addEventListener('click', function () { closeFtp(true); });
     // 路径输入框:回车直达
     if (pathInput) pathInput.addEventListener('keydown', function (e) {
       if (e.key !== 'Enter') return;
@@ -963,65 +1333,318 @@
       }).then(parseApiResponse)
         .then(function (r) {
           if (!r.ok) throw new Error(r.j.error || 'SFTP 连接失败');
-          state.ftp = { token: r.j.token, cwd: '/', entries: [], embedded: embedded };
+          state.ftp = { token: r.j.token, cwd: '/', entries: [], selected: {}, clip: null, embedded: embedded, specKey: key };
           ftpList('/');
         })
         .catch(function (err) { showFtpErr(err.message); });
     }
   }
 
-  function closeFtp() {
+  // SFTP 会话的身份:同一目标复用同一会话。端口缺省按 22 处理。
+  function ftpSpecKey(spec) {
+    return (spec.user || '') + '@' + (spec.host || '') + ':' + (spec.port || 22);
+  }
+
+  // keepState=true 时只拆 UI,保留 SFTP 会话——移动端关掉文件弹窗后,
+  // 顶部资源条仍在轮询,不能顺手把会话一起丢掉。
+  function closeFtp(keepState) {
     var scr = el('ftp-screen'); if (scr) scr.remove();
-    // 嵌入式面板:清空容器内容
+    if (keepState && state.ftp && state.ftp.token) return;
     var emb = el('ftp-embed'); if (emb) emb.innerHTML = '';
     state.ftp = null;
     state.ftpEmbed = false;
   }
 
+  // 判断是否已连接 SFTP
+  function ftpReady() {
+    return !!(state.ftp && state.ftp.token);
+  }
+
   function renderFtp() {
     var body = el('ftp-body');
     if (!body) return;
-    var ftp = state.ftp || { cwd: '/', entries: [] };
+    var ftp = state.ftp || { cwd: '/', entries: [], selected: {} };
+    if (!ftp.selected) ftp.selected = {};
     var pathInput = el('ftp-path');
     if (pathInput) pathInput.value = ftp.cwd || '/';
-    if (!ftp.entries || !ftp.entries.length) {
-      body.innerHTML = '<div class="muted" style="padding:16px">空目录</div>';
-      return;
-    }
-    var rows = ftp.entries.map(function (e) {
-      var icon = e.isDir ? '📁' : '📄';
-      return '<div class="ftp-row' + (e.isDir ? ' dir' : '') + '" data-path="' + esc(e.path) + '" data-dir="' + e.isDir + '">' +
-        '<span class="ftp-icon">' + icon + '</span>' +
-        '<span class="ftp-name">' + esc(e.name) + '</span>' +
-        '<span class="ftp-size">' + (e.isDir ? '-' : fmtSize(e.size)) + '</span>' +
-        '<span class="ftp-time">' + fmtTime(e.modTime) + '</span>' +
-        '<span class="ftp-actions">' +
-        (e.isDir ? '' : '<button class="btn sm ftp-action-icon" data-act="download" title="下载" aria-label="下载"><svg class="ftp-btn-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v11m0 0 4-4m-4 4-4-4M5 18v2h14v-2"/></svg></button>') +
-        (e.isDir ? '' : '<button class="btn sm" data-act="edit" data-size="' + e.size + '" title="' + (e.size > 1048576 ? '文件超过 1 MiB，禁止在线编辑' : '编辑') + '"' + (e.size > 1048576 ? ' disabled' : '') + '>编辑</button>') +
-        '<button class="btn sm" data-act="rename" title="重命名">重命名</button>' +
-        '<button class="btn sm danger" data-act="del">✕</button>' +
-        '</span></div>';
-    }).join('');
-    body.innerHTML = '<div class="ftp-headrow"><span class="h-icon"></span><span class="h-name">名称</span><span class="h-size">大小</span><span class="h-time">修改时间</span><span class="h-actions">操作</span></div>' + rows;
 
-    body.querySelectorAll('.ftp-row').forEach(function (row) {
-      var path = row.dataset.path, isDir = row.dataset.dir === 'true';
-      row.addEventListener('click', function (e) {
-        if (e.target.closest('.ftp-actions')) return;
-        if (isDir) ftpList(path);
+    var q = (ftp.filter || '').trim().toLowerCase();
+    var entries = q
+      ? ftp.entries.filter(function (e) { return e.name.toLowerCase().indexOf(q) >= 0; })
+      : ftp.entries;
+    var nSel = selectedFtpPaths().length;
+
+    // 结构对齐 komari:面包屑路径 → 图标工具栏 → 搜索行 → 两行式列表
+    body.innerHTML =
+      '<div class="ftp-iconbar">' + ftpIconbarHtml(nSel) + '</div>' +
+      '<div class="ftp-searchrow">' +
+        '<input id="ftp-filter" type="search" placeholder="筛选文件名…" value="' + esc(ftp.filter || '') + '" aria-label="筛选文件名">' +
+        (nSel ? '<span class="muted" style="font-size:11px">已选 ' + nSel + '</span>' : '') +
+      '</div>' +
+      '<div class="ftp-list">' +
+      (entries.length
+        ? entries.map(function (e) { return ftpItemHtml(e, ftp); }).join('')
+        : '<div class="ftp-empty">' + (q ? '没有匹配的文件' : '空目录') + '</div>') +
+      '</div>';
+
+    var filter = el('ftp-filter');
+    if (filter) filter.addEventListener('input', function () {
+      state.ftp.filter = filter.value;
+      var sel = filter.selectionStart;
+      renderFtp();
+      var nf = el('ftp-filter');
+      if (nf) { nf.focus(); nf.setSelectionRange(sel, sel); }
+    });
+
+    // 列表空白处右键 → 空白区菜单(与文件上右键分开)
+    body.addEventListener('contextmenu', function (e) {
+      if (e.target.closest('.ftp-item')) return;
+      e.preventDefault();
+      showFtpContext(e.clientX, e.clientY, true);
+    });
+    // 空白处左键 → 取消选择
+    body.addEventListener('click', function (e) {
+      if (e.target.closest('.ftp-item') || e.target.closest('.ftp-iconbar')) return;
+      if (Object.keys(ftp.selected).length) { ftp.selected = {}; renderFtp(); }
+    });
+
+    // 工具栏动作(依赖当前选中项,与 komari 的按钮禁用态一致)
+    body.querySelectorAll('.ftp-iconbar [data-act]').forEach(function (b) {
+      b.addEventListener('click', function (e) { e.stopPropagation(); runFtpAct(b.dataset.act, b.dataset.path); });
+    });
+
+    var lastPath = null;
+    body.querySelectorAll('.ftp-item').forEach(function (row) {
+      var p = row.dataset.path, isDir = row.dataset.dir === 'true';
+      var cb = row.querySelector('.ftp-select');
+      var syncCb = function () { if (cb) cb.checked = !!ftp.selected[p]; };
+      syncCb();
+      var onClick = function (e) {
+        if (e.target.closest('.ftp-item-more') || e.target.closest('.ftp-select')) return;
+        if (e.ctrlKey || e.metaKey) { toggleFtpSelect(p); return; }
+        if (e.shiftKey && lastPath) { selectFtpRange(lastPath, p); return; }
+        if (isDir) ftpList(p); else toggleFtpSelect(p);
+        lastPath = p;
+      };
+      row.addEventListener('click', onClick);
+      if (cb) cb.addEventListener('change', function () { toggleFtpSelect(p, cb.checked); lastPath = p; });
+      row.addEventListener('dblclick', function (e) {
+        if (e.target.closest('.ftp-item-more') || e.target.closest('.ftp-select')) return;
+        if (!isDir) ftpEdit(p, Number(row.dataset.size || 0));
       });
-      row.querySelectorAll('.ftp-actions .btn').forEach(function (b) {
-        b.addEventListener('click', function (e) {
-          e.stopPropagation();
-          var act = b.dataset.act;
-          if (act === 'download') ftpDownload(path);
-          if (act === 'edit') ftpEdit(path, Number(b.dataset.size || 0));
-          if (act === 'rename') ftpRename(path);
-          if (act === 'del') ftpDelete(path);
-        });
+      row.addEventListener('contextmenu', function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!ftp.selected[p]) { ftp.selected = {}; ftp.selected[p] = true; renderFtp(); }
+        showFtpContext(e.clientX, e.clientY, false);
+      });
+      row.querySelectorAll('.ftp-item-more [data-act]').forEach(function (b) {
+        b.addEventListener('click', function (e) { e.stopPropagation(); runFtpAct(b.dataset.act, p); });
       });
     });
   }
+
+  // 两行式文件行:图标 + (名称 / 元信息) + 悬停才出现的操作区
+  function ftpItemHtml(e, ftp) {
+    var sel = ftp.selected[e.path] ? ' selected' : '';
+    var meta = e.isDir
+      ? '<span class="ftp-item-meta"><span>目录</span><span>' + fmtTime(e.modTime) + '</span></span>'
+      : '<span class="ftp-item-meta"><span>' + fmtSize(e.size) + '</span><span>' + fmtTime(e.modTime) + '</span></span>';
+    var editBtn = (!e.isDir && e.size <= 1048576)
+      ? '<button class="btn" data-act="edit" title="编辑">✎</button>' : '';
+    var editBlocked = (!e.isDir && e.size > 1048576)
+      ? '<button class="btn" data-act="edit" title="超过 1 MiB，不可在线编辑" disabled>✎</button>' : '';
+    return '<div class="ftp-item' + (e.isDir ? ' dir' : '') + sel + '" data-path="' + esc(e.path) + '" data-dir="' + e.isDir + '" data-size="' + (e.size || 0) + '">' +
+      '<input class="ftp-select" type="checkbox" aria-label="选择 ' + esc(e.name) + '">' +
+      '<span class="ftp-item-icon">' + (e.isDir ? '📁' : '📄') + '</span>' +
+      '<span class="ftp-item-main">' +
+        '<span class="ftp-item-name" title="' + esc(e.path) + '">' + esc(e.name) + '</span>' + meta +
+      '</span>' +
+      '<span class="ftp-item-more">' +
+        '<button class="btn" data-act="download" title="下载">' + (e.isDir ? '📦' : '⬇') + '</button>' + editBtn + editBlocked +
+        '<button class="btn" data-act="rename" title="重命名">✎</button>' +
+        '<button class="btn" data-act="del" title="删除">🗑</button>' +
+      '</span></div>';
+  }
+
+  // 图标工具栏(komari 同一组动作,靠分隔线分组)
+  function ftpIconbarHtml(nSel) {
+    var one = nSel === 1;
+    function d(p) { return one ? ' data-path="' + esc(selectedFtpPaths()[0]) + '"' : ''; }
+    return '<button class="btn" data-act="mkfile" title="新建文件">📄</button>' +
+      '<button class="btn" data-act="newdir" title="新建文件夹">📁</button>' +
+      '<span class="sep"></span>' +
+      '<button class="btn" data-act="upload" title="上传文件">⬆</button>' +
+      '<button class="btn" data-act="download"' + d() + ' title="下载"' + (one ? '' : ' disabled') + '>⬇</button>' +
+      '<span class="sep"></span>' +
+      '<button class="btn" data-act="rename"' + d() + ' title="重命名"' + (one ? '' : ' disabled') + '>✎</button>' +
+      '<button class="btn" data-act="del"' + d() + ' title="删除"' + (nSel ? '' : ' disabled') + '>🗑</button>' +
+      '<span class="spacer"></span>' +
+      '<button class="btn" data-act="refresh" title="刷新">⟳</button>';
+  }
+
+  // 右键菜单:空白区(komari)——新建文件/新建文件夹/上传/粘贴/刷新
+  function ftpContextBlankItems() {
+    var hasClip = !!(state.ftp && state.ftp.clip && state.ftp.clip.paths.length);
+    return [
+      { act: 'mkfile', label: '新建文件' },
+      { act: 'newdir', label: '新建文件夹' },
+      { act: 'upload', label: '上传文件' },
+      { act: 'paste', label: '粘贴到当前目录', disabled: !hasClip },
+      { act: 'refresh', label: '刷新' },
+    ];
+  }
+
+  // 右键菜单:文件上(komari)——下载/编辑/复制/复制路径/剪切/粘贴/重命名/删除
+  function ftpContextFileItems() {
+    var n = selectedFtpPaths().length;
+    var hasClip = !!(state.ftp && state.ftp.clip && state.ftp.clip.paths.length);
+    return [
+      { act: 'download', label: (n > 1 ? '下载选中项' : '下载'), disabled: !n },
+      { act: 'edit', label: '编辑', disabled: n !== 1 },
+      { sep: true },
+      { act: 'copy', label: '复制' + (n ? ' (' + n + ')' : ''), disabled: !n },
+      { act: 'path', label: '复制路径', disabled: !n },
+      { act: 'cut', label: '剪切' + (n ? ' (' + n + ')' : ''), disabled: !n },
+      { sep: true },
+      { act: 'paste', label: '粘贴到当前目录', disabled: !hasClip },
+      { act: 'rename', label: '重命名', disabled: n !== 1 },
+      { act: 'del', label: (n > 1 ? '删除 ' + n + ' 项' : '删除'), danger: true, disabled: !n },
+    ];
+  }
+
+  function showFtpContext(x, y, isBlank) {
+    var old = el('ftp-context'); if (old) old.remove();
+    var items = isBlank ? ftpContextBlankItems() : ftpContextFileItems();
+    var menu = document.createElement('div');
+    menu.id = 'ftp-context';
+    menu.className = 'ftp-context';
+    menu.innerHTML = items.map(function (it) {
+      if (it.sep) return '<div class="sep"></div>';
+      return '<button data-act="' + it.act + '"' + (it.disabled ? ' disabled' : '') +
+        (it.danger ? ' class="danger"' : '') + '>' + esc(it.label) + '</button>';
+    }).join('');
+    document.body.appendChild(menu);
+    // 先挂载再定位,按实际尺寸收敛到视口内,避免贴边被裁掉
+    var w = menu.offsetWidth, h = menu.offsetHeight;
+    menu.style.left = Math.max(4, Math.min(x, window.innerWidth - w - 8)) + 'px';
+    menu.style.top = Math.max(4, Math.min(y, window.innerHeight - h - 8)) + 'px';
+    menu.querySelectorAll('button').forEach(function (b) {
+      b.addEventListener('click', function () {
+        var act = b.dataset.act;
+        menu.remove();
+        runFtpAct(act, b.dataset.path);
+      });
+    });
+    setTimeout(function () {
+      function close(e) { if (!menu.contains(e.target)) { menu.remove(); document.removeEventListener('click', close); } }
+      document.addEventListener('click', close);
+      document.addEventListener('keydown', function esc2(e) {
+        if (e.key === 'Escape') { menu.remove(); document.removeEventListener('keydown', esc2); }
+      });
+    }, 0);
+  }
+
+  // 动作分发:工具栏、行内按钮、右键菜单三处共用,保证语义一致
+  function runFtpAct(act, path) {
+    var ftp = state.ftp; if (!ftp) return;
+    var sel = selectedFtpPaths();
+    if (act === 'download') { if (path) ftpDownload(path); else sel.forEach(ftpDownload); }
+    if (act === 'edit') { var p = path || sel[0]; if (p) { var en = ftp.entries.filter(function (e) { return e.path === p; })[0]; ftpEdit(p, en ? en.size : 0); } }
+    if (act === 'rename') { var rp = path || sel[0]; if (rp) ftpRename(rp); }
+    if (act === 'del') { var list = path ? [path] : sel; if (!list.length) return; if (!confirm('删除 ' + list.length + ' 项?')) return; list.forEach(ftpDelete); }
+    if (act === 'copy') { if (sel.length) ftp.clip = { mode: 'copy', paths: sel }; }
+    if (act === 'cut') { if (sel.length) ftp.clip = { mode: 'cut', paths: sel }; }
+    if (act === 'paste') ftpPaste();
+    if (act === 'path') copyText(sel.join('\n'));
+    if (act === 'mkfile') ftpMkfile();
+    if (act === 'newdir') ftpNewdir();
+    if (act === 'upload') { var inp = el('ftp-fileinput'); if (inp) inp.click(); }
+    if (act === 'refresh') ftpList(ftp.cwd);
+  }
+
+  function toggleFtpSelect(p, force) {
+    if (!state.ftp) return;
+    if (force === true) state.ftp.selected[p] = true;
+    else if (force === false) delete state.ftp.selected[p];
+    else if (state.ftp.selected[p]) delete state.ftp.selected[p]; else state.ftp.selected[p] = true;
+    renderFtp();
+  }
+
+  function selectFtpRange(a, b) {
+    var ftp = state.ftp; if (!ftp) return;
+    var names = ftp.entries.map(function (e) { return e.path; });
+    var x = names.indexOf(a), y = names.indexOf(b);
+    if (x < 0 || y < 0) return;
+    if (x > y) { var t = x; x = y; y = t; }
+    for (var i = x; i <= y; i++) ftp.selected[names[i]] = true;
+    renderFtp();
+  }
+
+  function selectedFtpPaths() {
+    var ftp = state.ftp; if (!ftp) return [];
+    return Object.keys(ftp.selected || {});
+  }
+
+  function showFtpContext(x, y) {
+    var old = el('ftp-context'); if (old) old.remove();
+    var menu = document.createElement('div');
+    menu.id = 'ftp-context'; menu.className = 'ftp-context';
+    menu.style.left = Math.max(4, x) + 'px'; menu.style.top = Math.max(4, y) + 'px';
+    var n = selectedFtpPaths().length;
+    menu.innerHTML = '<button data-act="copy">复制' + (n ? ' (' + n + ')' : '') + '</button>' +
+      '<button data-act="cut">剪切' + (n ? ' (' + n + ')' : '') + '</button>' +
+      '<button data-act="paste">粘贴到当前目录</button>' +
+      '<button data-act="path">复制路径</button>' +
+      '<button data-act="delete">删除</button>';
+    document.body.appendChild(menu);
+    menu.querySelectorAll('button').forEach(function (b) {
+      b.addEventListener('click', function () {
+        var act = b.dataset.act;
+        if (act === 'copy' || act === 'cut') { state.ftp.clip = { mode: act, paths: selectedFtpPaths() }; }
+        if (act === 'paste') ftpPaste();
+        if (act === 'path') copyText(selectedFtpPaths().join('\n'));
+        if (act === 'delete') selectedFtpPaths().forEach(ftpDelete);
+        menu.remove();
+      });
+    });
+    setTimeout(function () { document.addEventListener('click', function close(e) { if (!menu.contains(e.target)) { menu.remove(); document.removeEventListener('click', close); } }); }, 0);
+  }
+
+  function copyText(text) {
+    if (!text) return;
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).catch(function () { legacyCopy(text); }); else legacyCopy(text);
+  }
+
+  function ftpPaste() {
+    var ftp = state.ftp, clip = ftp && ftp.clip;
+    if (!ftp || !clip || !clip.paths.length) { showFtpErr('剪贴板为空'); return; }
+    var url = '/api/sftp/' + (clip.mode === 'cut' ? 'move' : 'copy') + '?token=' + encodeURIComponent(ftp.token);
+    ftpApi('POST', url, { sources: clip.paths, dst: ftp.cwd }).then(function (j) {
+      if (j.errors && j.errors.length) showFtpErr('部分失败: ' + j.errors.join('; '));
+      if (clip.mode === 'cut') ftp.clip = null;
+      ftpList(ftp.cwd);
+    }).catch(function (err) { showFtpErr(err.message); });
+  }
+
+  // 目录打包下载:交给浏览器直接拉 zip 流
+  function ftpArchive(path) {
+    var ftp = state.ftp; if (!ftp) return;
+    var url = '/api/sftp/archive?token=' + encodeURIComponent(ftp.token) + '&path=' + encodeURIComponent(path);
+    window.open(url, '_blank');
+  }
+
+  // 新建空文件
+  function ftpMkfile() {
+    var ftp = state.ftp; if (!ftp) return;
+    var name = prompt('新文件名:');
+    if (!name) return;
+    var target = ((ftp.cwd || '/').replace(/\/+$/, '')) + '/' + name;
+    ftpApi('POST', '/api/sftp/mkfile?token=' + encodeURIComponent(ftp.token), { path: target })
+      .then(function () { ftpList(ftp.cwd); })
+      .catch(function (err) { showFtpErr(err.message); });
+  }
+
 
   function ftpList(dir) {
     var ftp = state.ftp; if (!ftp) return;
@@ -1031,6 +1654,8 @@
       .then(function (j) {
         ftp.cwd = j.path || dir || '/';
         ftp.entries = j.entries || [];
+        // 换目录后旧选中项可能已不存在,先清掉,避免复制/删除打到失效路径
+        ftp.selected = filterStaleSelection(ftp.entries, ftp.selected);
         if (el('ftp-body')) renderFtp();
       })
       .catch(function (err) { showFtpErr(err.message); });
@@ -1090,38 +1715,97 @@
     screen.id = 'ftp-edit-screen';
     screen.className = 'screen open ftp-edit-screen';
     screen.innerHTML = '<div class="card ftp-edit-card">' +
-      '<div class="ftp-edit-head"><h3>编辑文件</h3><span class="spacer"></span><span class="muted">最大 1 MiB</span></div>' +
+      '<div class="ftp-edit-head"><h3>编辑文件</h3>' +
+      '<span id="ftp-edit-dirty" class="ftp-edit-dirty" style="display:none">● 未保存</span>' +
+      '<span class="spacer"></span><span class="muted">最大 1 MiB · Ctrl+S 保存</span></div>' +
       '<div class="ftp-edit-path" title="' + esc(path) + '">' + esc(path) + '</div>' +
-      '<div class="ftp-edit-meta">当前大小：<span id="ftp-edit-size">' + fmtSize(size) + '</span></div>' +
-      '<textarea id="ftp-edit-content" class="ftp-edit-content" spellcheck="false"></textarea>' +
+      '<div class="ftp-edit-meta">大小：<span id="ftp-edit-size">' + fmtSize(size) + '</span>' +
+      ' · 行数：<span id="ftp-edit-lines">-</span></div>' +
+      '<div class="ftp-edit-wrap">' +
+      '<div class="ftp-edit-gutter" id="ftp-edit-gutter" aria-hidden="true"></div>' +
+      '<textarea id="ftp-edit-content" class="ftp-edit-content" spellcheck="false" wrap="off"></textarea>' +
+      '</div>' +
       '<div id="ftp-edit-err" class="err-banner" style="display:none"></div>' +
       '<div class="footer"><button id="ftp-edit-cancel" class="btn">取消</button><button id="ftp-edit-save" class="btn primary">保存</button></div>' +
       '</div>';
     document.body.appendChild(screen);
     var textarea = el('ftp-edit-content');
+    var gutter = el('ftp-edit-gutter');
     var save = el('ftp-edit-save');
+    var dirtyFlag = el('ftp-edit-dirty');
+    var savedContent = content;
     textarea.value = content;
     textarea.focus();
-    textarea.addEventListener('input', function () {
+
+    // 刷新前提醒:有未保存内容时拦住页面刷新/关闭
+    function guard(e) {
+      if (textarea.value !== savedContent) { e.preventDefault(); e.returnValue = ''; }
+    }
+    window.addEventListener('beforeunload', guard);
+    function dispose() {
+      window.removeEventListener('beforeunload', guard);
+      screen.remove();
+    }
+
+    var GUTTER_MAX = 2000; // 超大文件不渲行号槽,避免几万个 DOM 节点卡死页面
+    function sync() {
+      var lines = textarea.value.split('\n').length;
+      el('ftp-edit-lines').textContent = lines;
+      var many = lines > GUTTER_MAX;
+      gutter.style.display = many ? 'none' : '';
+      if (!many) {
+        var w = String(lines).length, parts = new Array(lines);
+        for (var i = 1; i <= lines; i++) parts[i - 1] = (' '.repeat(Math.max(0, w - String(i).length))) + i;
+        gutter.textContent = parts.join('\n');
+      }
       var bytes = new Blob([textarea.value]).size;
       el('ftp-edit-size').textContent = fmtSize(bytes);
       save.disabled = bytes > 1048576;
+      dirtyFlag.style.display = textarea.value !== savedContent ? '' : 'none';
       if (bytes > 1048576) showFtpEditorErr('内容超过 1 MiB，无法保存');
+    }
+    textarea.addEventListener('input', sync);
+    textarea.addEventListener('scroll', function () { gutter.scrollTop = textarea.scrollTop; });
+    textarea.addEventListener('keydown', function (e) {
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        var r = applyIndent(textarea.value, textarea.selectionStart, textarea.selectionEnd, e.shiftKey);
+        textarea.setRangeText(r.value, 0, textarea.value.length, 'preserve');
+        textarea.selectionStart = r.start;
+        textarea.selectionEnd = r.end;
+        sync();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        doSave();
+      }
     });
-    el('ftp-edit-cancel').onclick = function () { screen.remove(); };
-    save.onclick = function () {
+
+    function doSave() {
       var bytes = new Blob([textarea.value]).size;
       if (bytes > 1048576) { showFtpEditorErr('内容超过 1 MiB，无法保存'); return; }
       save.disabled = true;
       save.textContent = '保存中...';
       ftpApi('POST', '/api/sftp/edit?token=' + encodeURIComponent(state.ftp.token), { path: path, content: textarea.value })
-        .then(function () { screen.remove(); ftpList(state.ftp.cwd); })
+        .then(function () {
+          savedContent = textarea.value;
+          dirtyFlag.style.display = 'none';
+          save.textContent = '已保存';
+          setTimeout(function () { dispose(); ftpList(state.ftp ? state.ftp.cwd : '/'); }, 500);
+        })
         .catch(function (err) {
           showFtpEditorErr(err.message);
           save.disabled = false;
           save.textContent = '保存';
         });
+    }
+    el('ftp-edit-cancel').onclick = function () {
+      if (textarea.value !== savedContent && !confirm('内容还没保存，关闭会丢失修改。确定关闭？')) return;
+      dispose();
     };
+    save.onclick = doSave;
+    sync();
   }
 
   function showFtpEditorErr(msg) {
@@ -1131,37 +1815,175 @@
     banner.style.display = 'block';
   }
 
+  // 内联重命名:直接在行内换成输入框,Enter 提交 / Esc 取消 / 失焦提交。
+  // komari 的语义就是这样,不再弹 prompt。
   function ftpRename(path) {
-    var newName = prompt('新名称(可含路径):', path.split('/').pop());
-    if (!newName) return;
-    var dir = path.slice(0, path.lastIndexOf('/') + 1);
-    ftpApi('POST', '/api/sftp/rename?token=' + encodeURIComponent(state.ftp.token), { old: path, new: dir + newName })
-      .then(function () { ftpList(state.ftp.cwd); })
-      .catch(function (err) { showFtpErr(err.message); });
+    var ftp = state.ftp; if (!ftp) return;
+    var row = document.querySelector('.ftp-item[data-path="' + cssEsc(path) + '"]');
+    if (!row) return;
+    var nameEl = row.querySelector('.ftp-item-name');
+    if (!nameEl) return;
+    var oldName = path.split('/').pop();
+    var input = document.createElement('input');
+    input.className = 'ftp-rename-input';
+    input.value = oldName;
+    input.setAttribute('aria-label', '重命名 ' + oldName);
+    nameEl.replaceWith(input);
+    input.focus();
+    var dot = oldName.lastIndexOf('.');
+    input.setSelectionRange(0, dot > 0 ? dot : oldName.length);
+
+    var done = false;
+    function cancel() {
+      if (done) return;
+      done = true;
+      renderFtp();
+    }
+    function commit() {
+      if (done) return;
+      var newName = input.value.trim();
+      if (!newName || newName === oldName) { cancel(); return; }
+      if (newName.indexOf('/') >= 0) { showFtpErr('名称不能含 /'); return; }
+      done = true;
+      var dir = path.slice(0, path.lastIndexOf('/') + 1);
+      ftpApi('POST', '/api/sftp/rename?token=' + encodeURIComponent(ftp.token), { old: path, new: dir + newName })
+        .then(function () { ftpList(ftp.cwd); })
+        .catch(function (err) { showFtpErr(err.message); renderFtp(); });
+    }
+    input.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') { e.preventDefault(); commit(); }
+      else if (e.key === 'Escape') { e.preventDefault(); cancel(); }
+      e.stopPropagation();
+    });
+    input.addEventListener('blur', commit);
+  }
+
+  // CSS.escape 的兜底:文件名里可能有引号/反斜杠,直接拼选择器会炸
+  function cssEsc(s) {
+    if (window.CSS && CSS.escape) return CSS.escape(s);
+    return String(s).replace(/[\\"\n\r]/g, '\\$&');
   }
 
   function ftpUploadFiles(files) {
     var ftp = state.ftp; if (!ftp) return;
     var dir = ftp.cwd || '/';
-    Array.prototype.forEach.call(files, function (file) {
-      var fd = new FormData();
-      fd.append('file', file);
-      fd.append('dir', dir);
-      fd.append('token', ftp.token);
-      fetch('/api/sftp/upload', { method: 'POST', body: fd })
-        .then(function (res) { return res.json(); })
-        .then(function (j) {
-          if (!j.ok) throw new Error(j.error || '上传失败');
-          ftpList(ftp.cwd);
-        })
-        .catch(function (err) { showFtpErr(err.message); });
+    Array.prototype.forEach.call(files, function (file) { uploadOneFile(file, dir); });
+  }
+
+  // 单文件上传,带进度条。必须用 XHR:fetch 拿不到上传(upload)进度。
+  // 进度条渲染在列表上方的 #ftp-uploads 容器里,ftpList 只刷 #ftp-body,互不干扰。
+  function uploadOneFile(file, dir) {
+    var ftp = state.ftp; if (!ftp) return;
+    var wrap = el('ftp-uploads');
+    if (!wrap) return;
+
+    var box = document.createElement('div');
+    box.className = 'ftp-upload-progress';
+    box.innerHTML = '<span class="ftp-upload-name"></span><progress max="100" value="0"></progress><span class="ftp-upload-status"></span>';
+    box.querySelector('.ftp-upload-name').textContent = file.name;
+    var bar = box.querySelector('progress');
+    var st = box.querySelector('.ftp-upload-status');
+    st.textContent = '0%';
+    wrap.appendChild(box);
+
+    var fd = new FormData();
+    fd.append('file', file);
+    fd.append('dir', dir);
+    fd.append('token', ftp.token);
+
+    var xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/sftp/upload');
+    xhr.upload.addEventListener('progress', function (ev) {
+      if (!ev.lengthComputable || !ev.total) { st.textContent = '上传中...'; return; }
+      var pct = Math.round(ev.loaded * 100 / ev.total);
+      bar.value = pct;
+      st.textContent = pct + '%';
     });
+    var finished = false;
+    function done(msg, ok) {
+      if (finished) return;
+      finished = true;
+      st.textContent = msg;
+      if (ok) { setTimeout(function () { box.remove(); }, 1500); ftpList(ftp.cwd); }
+      else { box.style.color = 'var(--err)'; bar.remove(); }
+    }
+    xhr.addEventListener('load', function () {
+      var j = null;
+      try { j = JSON.parse(xhr.responseText); } catch (e) { /* 非 JSON:走失败分支 */ }
+      if (xhr.status >= 200 && xhr.status < 300 && j && j.ok) done('完成', true);
+      else done('失败: ' + ((j && j.error) || ('HTTP ' + xhr.status)), false);
+    });
+    xhr.addEventListener('error', function () { done('网络错误', false); });
+    xhr.addEventListener('abort', function () { done('已取消', false); });
+    xhr.send(fd);
+  }
+
+  // 拖拽上传。只认文件拖拽,文本/链接拖进来时不拦截(不 preventDefault)。
+  function bindFtpDropzone(zone) {
+    if (!zone || zone.dataset.bound) return;
+    zone.dataset.bound = '1';
+    var depth = 0;
+    zone.addEventListener('dragenter', function (e) {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      depth++;
+      zone.classList.add('dragover');
+    });
+    zone.addEventListener('dragover', function (e) {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+    });
+    zone.addEventListener('dragleave', function (e) {
+      if (!hasFiles(e)) return;
+      depth = Math.max(0, depth - 1);
+      if (!depth) zone.classList.remove('dragover');
+    });
+    zone.addEventListener('drop', function (e) {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      depth = 0;
+      zone.classList.remove('dragover');
+      var files = e.dataTransfer && e.dataTransfer.files;
+      if (files && files.length) ftpUploadFiles(files);
+    });
+  }
+
+  function hasFiles(e) {
+    var dt = e && e.dataTransfer;
+    return !!(dt && dt.types && Array.prototype.indexOf.call(dt.types, 'Files') !== -1);
   }
 
   function showFtpErr(msg) {
     var b = el('ftp-err');
     if (b) { b.textContent = msg; b.style.display = 'block'; setTimeout(function () { b.style.display = 'none'; }, 5000); }
     else alert(msg);
+  }
+
+  // ---------- 供测试切片的纯函数 ----------
+  // 编辑器 Tab 缩进:无选中插两格;有选中则整段行首缩进/反缩进。
+  // 只作用于选区起始行到结束行;行内已有空格不碰,反缩进每行最多去两格。
+  function applyIndent(value, start, end, shift) {
+    if (start === end) {
+      if (shift) return { value: value, start: start, end: end };
+      return { value: value.slice(0, start) + '  ' + value.slice(end), start: start + 2, end: start + 2 };
+    }
+    var lineStart = value.lastIndexOf('\n', start - 1) + 1;
+    var sel = value.slice(lineStart, end);
+    var next = shift ? sel.replace(/^ {1,2}/gm, '') : sel.replace(/^/gm, '  ');
+    var delta = next.length - sel.length;
+    return { value: value.slice(0, lineStart) + next + value.slice(end), start: start, end: end + delta };
+  }
+
+  // 换目录后过滤失效选中:只保留当前列表中仍存在的 path。
+  function filterStaleSelection(entries, selected) {
+    var live = {};
+    if (entries && selected) {
+      for (var i = 0; i < entries.length; i++) {
+        if (selected[entries[i].path]) live[entries[i].path] = true;
+      }
+    }
+    return live;
   }
 
   // ---------- 启动 ----------

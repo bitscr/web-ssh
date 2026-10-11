@@ -372,31 +372,50 @@ select option { background: var(--panel); color: var(--text); }
   flex: 1; min-height: 260px; overflow-y: auto;
   font-size: 15px;
 }
-.ftp-headrow,
-.ftp-row {
-  display: grid;
-  grid-template-columns: 32px minmax(0, 1fr) 90px 150px max-content;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 10px;
+/* 两行式文件行(对齐 komari):图标 + 名称/元信息堆叠 + 悬停操作区。
+   旧版是 5 列 grid,而每行渲染 6 个子元素,导致第 6 个换行、文字错位。 */
+.ftp-list { padding: 4px 0; }
+.ftp-item {
+  display: flex; align-items: center; gap: 8px; min-width: 0;
+  padding: 6px 8px; border-radius: 6px; cursor: default;
 }
-.ftp-headrow {
-  color: var(--muted); font-size: 12px; font-weight: 600; letter-spacing: .3px;
-  border-bottom: 1px solid var(--border);
-  position: sticky; top: 0; background: rgba(22,27,34,.95);
-  text-transform: uppercase;
-}
-.ftp-row {
-  cursor: default;
-  border-bottom: 1px solid rgba(240,246,252,.05);
-  border-radius: 6px;
-}
-.ftp-row:hover { background: rgba(68,147,248,.08); }
-.ftp-row.dir { cursor: pointer; }
-.ftp-row .ftp-icon { font-size: 16px; }
-.ftp-row .ftp-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ftp-actions { display: flex; align-items: center; justify-content: flex-end; gap: 4px; flex-wrap: nowrap; min-width: max-content; }
-.ftp-actions .btn:disabled { opacity: .45; cursor: not-allowed; }
+.ftp-item:hover { background: rgba(68,147,248,.08); }
+.ftp-item.selected { background: var(--accent-soft); }
+.ftp-item.dir { cursor: pointer; }
+.ftp-item .ftp-item-icon { flex: 0 0 auto; display: flex; align-items: center; justify-content: center; width: 20px; height: 20px; font-size: 16px; }
+.ftp-item .ftp-item-main { min-width: 0; flex: 1 1 auto; display: flex; flex-direction: column; gap: 1px; }
+.ftp-item .ftp-item-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; color: var(--text); }
+.ftp-item .ftp-item-meta { display: flex; gap: 10px; font-size: 11px; color: var(--muted); white-space: nowrap; }
+.ftp-item .ftp-item-meta span { overflow: hidden; text-overflow: ellipsis; }
+.ftp-item .ftp-item-more { flex: 0 0 auto; display: flex; gap: 2px; opacity: 0; transition: opacity .12s; }
+.ftp-item:hover .ftp-item-more,
+.ftp-item.selected .ftp-item-more { opacity: 1; }
+.ftp-item .ftp-item-more .btn { min-height: 26px; padding: 3px 7px; font-size: 13px; background: transparent; border-color: transparent; }
+.ftp-item .ftp-item-more .btn:hover { background: rgba(255,255,255,.1); border-color: var(--border); }
+.ftp-item .ftp-item-more .btn:disabled { opacity: .35; cursor: not-allowed; }
+.ftp-empty { padding: 18px; text-align:center; color: var(--muted); font-size: 13px; }
+.ftp-parent { color: var(--muted); }
+.ftp-create-row { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 6px; background: var(--accent-soft); margin: 2px 0; }
+.ftp-create-row input { flex: 1; min-width: 0; padding: 4px 6px; font-size: 13px; background: rgba(1,4,9,.7); border: 1px solid var(--accent); border-radius: 5px; color: var(--text); outline: none; }
+.ftp-rename-input { flex: 1; min-width: 0; padding: 3px 6px; font-size: 13px; background: rgba(1,4,9,.7); border: 1px solid var(--accent); border-radius: 5px; color: var(--text); outline: none; }
+.ftp-iconbar { display: flex; align-items: center; gap: 2px; padding: 5px 6px; border-bottom: 1px solid var(--border); }
+.ftp-iconbar .btn { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; min-height: 28px; padding: 0; font-size: 14px; background: transparent; border: 0; border-radius: 5px; color: var(--muted); }
+.ftp-iconbar .btn:hover { background: rgba(255,255,255,.08); color: var(--text); }
+.ftp-iconbar .btn:disabled { opacity: .35; cursor: not-allowed; }
+.ftp-iconbar .sep { width: 1px; height: 16px; margin: 0 4px; background: var(--border); }
+.ftp-iconbar .spacer { flex: 1; }
+.ftp-searchrow { display: flex; align-items: center; gap: 6px; padding: 5px 6px; border-bottom: 1px solid var(--border); }
+.ftp-searchrow input { flex: 1; min-width: 0; padding: 5px 7px; font-size: 13px; background: rgba(1,4,9,.55); border: 1px solid var(--border); border-radius: 5px; color: var(--text); outline: none; }
+.ftp-context .sep { height: 1px; margin: 4px 6px; background: var(--border); }
+.ftp-context button.danger { color: #f48771; }
+.ftp-context button:disabled { opacity: .4; cursor: default; }
+.ftp-context button:disabled:hover { background: transparent; }
+.ftp-select { width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer; }
+.ftp-drop-hint { width: 100%; text-align: center; padding: 3px; font-size: 11px; }
+#ftp-dropzone { min-height: 30px; border: 1px dashed transparent; border-radius: 6px; }
+#ftp-dropzone.dragover { border-color: var(--accent); background: var(--accent-soft); color: var(--text); }
+.ftp-upload-progress { display: flex; align-items: center; gap: 8px; padding: 5px 0; font-size: 11px; color: var(--muted); }
+.ftp-upload-progress progress { width: 100px; accent-color: var(--accent); }
 .ftp-edit-screen { z-index: 120; }
 .ftp-edit-card {
   width: min(900px, 94vw) !important;
@@ -439,23 +458,11 @@ select option { background: var(--panel); color: var(--text); }
 .ftp-edit-content:focus { border-color: var(--accent); box-shadow: none; }
 .ftp-edit-card .err-banner { margin: 10px 0 0; }
 .ftp-edit-card .footer { margin-top: 12px; }
-.ftp-row .ftp-size, .ftp-row .ftp-time { color: var(--muted); font-size: 14px; }
-.ftp-row .ftp-actions { text-align: right; white-space: nowrap; }
-.ftp-row .ftp-actions .btn { padding: 3px 7px; font-size: 13px; margin-left: 3px; }
-
-/* 嵌入式右侧面板:面板窄,用紧凑网格(隐藏时间列) */
-.sftp-pane .ftp-headrow,
-.sftp-pane .ftp-row {
-  grid-template-columns: 24px minmax(0, 1fr) 58px max-content;
-  gap: 6px;
-  padding: 6px;
-}
-.sftp-pane .ftp-headrow .h-time,
-.sftp-pane .ftp-row .ftp-time { display: none; }
-.sftp-pane .ftp-headrow .h-size,
-.sftp-pane .ftp-row .ftp-size { font-size: 13px; }
-.sftp-pane .ftp-row .ftp-actions .btn { min-height: 30px !important; padding: 4px 6px !important; font-size: 11px !important; margin-left: 0; }
-.sftp-pane .ftp-row .ftp-actions .ftp-action-icon { width: 30px; padding: 4px !important; }
+/* 嵌入式右侧面板:面板窄,元信息只留大小,操作区常显(触摸设备无 hover) */
+.sftp-pane .ftp-item .ftp-item-meta span:last-child { display: none; }
+.sftp-pane .ftp-item .ftp-item-more { opacity: 1; }
+.sftp-pane .ftp-item { padding: 5px 6px; gap: 6px; }
+.sftp-pane .ftp-item .ftp-item-more .btn { min-height: 26px; padding: 3px 6px; font-size: 12px; }
 .sftp-pane .ftp-pathrow .ftp-path-input { font-size: 13px; padding: 6px 7px; }
 .sftp-pane .ftp-body { min-height: 0; }
 .sftp-pane .ftp-toolbar .btn { padding: 5px 7px; font-size: 13px; }
@@ -671,3 +678,60 @@ select option { background: var(--panel); color: var(--text); }
   border-radius: 999px;
 }
 .xterm .xterm-viewport::-webkit-scrollbar-thumb:hover { background: rgba(240,246,252,.32); background-clip: padding-box; }
+
+/* ---------- 多标签工作台 / 搜索 / 资源条 ---------- */
+.wb-tabbar {
+  flex: 0 0 auto; display: flex; align-items: stretch; gap: 3px;
+  min-height: 40px; padding: 4px 10px 0; overflow-x: auto;
+  background: rgba(13,17,23,.88); border-bottom: 1px solid var(--hairline);
+}
+.wb-tab {
+  display: inline-flex; align-items: center; gap: 7px; min-width: 120px; max-width: 230px;
+  padding: 7px 8px 7px 11px; color: var(--muted); background: rgba(33,38,45,.7);
+  border: 1px solid transparent; border-bottom: 0; border-radius: 7px 7px 0 0;
+  cursor: pointer; user-select: none;
+}
+.wb-tab:hover { color: var(--text); background: var(--panel2); }
+.wb-tab.active { color: var(--text); background: var(--panel); border-color: var(--border); }
+.wb-tab.err { color: #ff7b72; }
+.wb-tab-dot { width: 7px; height: 7px; flex: 0 0 7px; border-radius: 50%; background: var(--warn); }
+.wb-tab.active .wb-tab-dot { background: var(--ok); box-shadow: 0 0 5px rgba(63,185,80,.65); }
+.wb-tab.err .wb-tab-dot { background: var(--err); }
+.wb-tab-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+.wb-tab-close { color: var(--muted); border: 0; background: transparent; padding: 2px 4px; cursor: pointer; border-radius: 4px; }
+.wb-tab-close:hover { color: var(--text); background: var(--panel3); }
+.wb-search { flex: 0 0 auto; display: flex; align-items: center; gap: 6px; padding: 6px 10px; background: rgba(22,27,34,.95); border-bottom: 1px solid var(--hairline); }
+.wb-search input { flex: 1; min-width: 120px; max-width: 500px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.wb-resbar { flex: 0 0 auto; display: flex; align-items: center; gap: 14px; min-height: 36px; padding: 5px 12px; overflow-x: auto; white-space: nowrap; background: rgba(22,27,34,.92); border-bottom: 1px solid var(--hairline); font-size: 11px; }
+.res-item { display: inline-flex; align-items: center; gap: 5px; }
+.res-label { color: var(--muted); }
+.res-track { width: 48px; height: 6px; overflow: hidden; background: var(--panel3); border-radius: 99px; }
+.res-fill { display: block; height: 100%; background: var(--ok); border-radius: inherit; }
+.res-fill.mid { background: var(--warn); }
+.res-fill.hi { background: var(--err); }
+.res-val { color: var(--text); font-variant-numeric: tabular-nums; }
+.term-hosts { flex: 1 1 auto; min-height: 0; position: relative; }
+.term-host { position: absolute; inset: 0; padding: 6px; }
+.term-host .xterm { height: 100%; }
+.term-host .xterm-viewport { overscroll-behavior: contain; }
+
+/* 文件选择、右键菜单和拖拽上传 */
+.ftp-select { width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer; }
+.ftp-row.selected { background: var(--accent-soft); }
+.ftp-drop-hint { width: 100%; text-align: center; padding: 3px; font-size: 11px; }
+#ftp-dropzone { min-height: 30px; border: 1px dashed transparent; border-radius: 6px; }
+#ftp-dropzone.dragover { border-color: var(--accent); background: var(--accent-soft); color: var(--text); }
+.ftp-context { position: fixed; z-index: 180; min-width: 180px; padding: 5px; background: var(--panel); border: 1px solid var(--border-strong); border-radius: 8px; box-shadow: var(--shadow-lg); }
+.ftp-context button { display: block; width: 100%; padding: 8px 10px; color: var(--text); background: transparent; border: 0; border-radius: 5px; text-align: left; cursor: pointer; font-size: 13px; }
+.ftp-context button:hover { background: var(--accent-soft); }
+.ftp-upload-progress { display: flex; align-items: center; gap: 8px; padding: 5px 0; font-size: 11px; color: var(--muted); }
+.ftp-upload-progress progress { width: 100px; accent-color: var(--accent); }
+
+@media (max-width: 640px) {
+  .wb-tabbar { padding-left: 5px; padding-right: 5px; }
+  .wb-tab { min-width: 105px; }
+  .wb-search { flex-wrap: wrap; }
+  .wb-search input { max-width: none; flex-basis: 100%; }
+  .wb-resbar { gap: 10px; }
+}
+

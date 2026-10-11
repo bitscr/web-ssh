@@ -3,6 +3,7 @@
 package sshx
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -12,6 +13,9 @@ import (
 	"os"
 	"path"
 	"sort"
+	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/pkg/sftp"
@@ -38,27 +42,47 @@ type SFTPSession struct {
 	client    *sftp.Client
 	cwd       string
 	created   time.Time
+	lastOpMu  sync.Mutex
+	lastOp    time.Time
+	closeOnce sync.Once
+	closeErr  error
+}
+
+// Touch 记录最近一次经过服务端的操作,供闲置会话回收器判断。
+func (s *SFTPSession) Touch() {
+	s.lastOpMu.Lock()
+	s.lastOp = time.Now()
+	s.lastOpMu.Unlock()
+}
+
+// LastOp 返回最近操作时间。
+func (s *SFTPSession) LastOp() time.Time {
+	s.lastOpMu.Lock()
+	defer s.lastOpMu.Unlock()
+	return s.lastOp
 }
 
 // Close 幂等关闭。
 func (s *SFTPSession) Close() error {
-	var errs []error
-	if s.client != nil {
-		if err := s.client.Close(); err != nil {
-			errs = append(errs, err)
+	s.closeOnce.Do(func() {
+		var errs []error
+		if s.client != nil {
+			if err := s.client.Close(); err != nil {
+				errs = append(errs, err)
+			}
+			s.client = nil
 		}
-		s.client = nil
-	}
-	if s.sshClient != nil {
-		if err := s.sshClient.Close(); err != nil {
-			errs = append(errs, err)
+		if s.sshClient != nil {
+			if err := s.sshClient.Close(); err != nil {
+				errs = append(errs, err)
+			}
+			s.sshClient = nil
 		}
-		s.sshClient = nil
-	}
-	if len(errs) > 0 {
-		return errors.Join(errs...)
-	}
-	return nil
+		if len(errs) > 0 {
+			s.closeErr = errors.Join(errs...)
+		}
+	})
+	return s.closeErr
 }
 
 // dialSSHClient 复用 ConnSpec 的认证配置拨号(与 Dial 同一套密钥逻辑)。
@@ -213,6 +237,110 @@ func (s *SFTPSession) Rename(oldp, newp string) error {
 		return errors.New("目标路径必须为绝对路径")
 	}
 	return s.client.Rename(s.resolve(oldp), path.Clean("/"+newp))
+}
+
+// Chmod 修改权限。mode 由 server 层校验为 3-4 位八进制。
+func (s *SFTPSession) Chmod(p string, mode uint32) error {
+	abs := s.resolve(p)
+	return s.client.Chmod(abs, os.FileMode(mode))
+}
+
+// Chown 修改属主/属组。SFTP 协议只接受数字 uid/gid,
+// 名字到 id 的解析走远端 `id -u/-g`,找不到时明确报错而不是静默跳过。
+func (s *SFTPSession) Chown(p string, owner, group string) error {
+	abs := s.resolve(p)
+	uid, gid, err := s.lookupIDs(owner, group)
+	if err != nil {
+		return err
+	}
+	return s.client.Chown(abs, uid, gid)
+}
+
+// lookupIDs 把 owner/group 名解析成 uid/gid。
+// 两者都给数字时直接用;名字通过一次远端 shell 调用解析(限 3 秒)。
+func (s *SFTPSession) lookupIDs(owner, group string) (int, int, error) {
+	toNum := func(v string) (int, bool) {
+		if v == "" {
+			return -1, true // 未提供,由另一侧决定
+		}
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			return 0, false
+		}
+		return n, true
+	}
+	uidNum, ownerIsNum := toNum(owner)
+	gidNum, groupIsNum := toNum(group)
+
+	var uid, gid = -1, -1
+	if ownerIsNum && owner != "" {
+		uid = uidNum
+	}
+	if groupIsNum && group != "" {
+		gid = gidNum
+	}
+	if owner == "" && group == "" {
+		return 0, 0, errors.New("owner/group 至少提供一个")
+	}
+	if uid >= 0 && gid >= 0 {
+		return uid, gid, nil
+	}
+
+	// 名字解析:`id -u <name>` / `id -g <name>`,输出必须是纯数字
+	run := func(arg, val string) (int, error) {
+		if val == "" {
+			return -1, nil
+		}
+		session, err := s.sshClient.NewSession()
+		if err != nil {
+			return 0, err
+		}
+		defer session.Close()
+		session.Stderr = nil
+		done := make(chan error, 1)
+		var outBuf bytes.Buffer
+		session.Stdout = &outBuf
+		go func() { done <- session.Run("id -" + arg + " " + shellQuote(val)) }()
+		select {
+		case err := <-done:
+			if err != nil {
+				return 0, fmt.Errorf("用户/组 %q 不存在或解析失败", val)
+			}
+		case <-time.After(3 * time.Second):
+			session.Close()
+			return 0, fmt.Errorf("解析用户/组 %q 超时", val)
+		}
+		out := strings.TrimSpace(outBuf.String())
+		n, err := strconv.Atoi(out)
+		if err != nil || n < 0 {
+			return 0, fmt.Errorf("用户/组 %q 解析结果异常", val)
+		}
+		return n, nil
+	}
+
+	if uid < 0 {
+		u, err := run("u", owner)
+		if err != nil {
+			return 0, 0, err
+		}
+		uid = u
+	}
+	if gid < 0 {
+		g, err := run("g", group)
+		if err != nil {
+			return 0, 0, err
+		}
+		gid = g
+	}
+	if uid < 0 || gid < 0 {
+		return 0, 0, errors.New("owner/group 解析失败")
+	}
+	return uid, gid, nil
+}
+
+// shellQuote 单引号包裹,内部单引号按 POSIX 方式转义。
+func shellQuote(v string) string {
+	return "'" + strings.ReplaceAll(v, "'", `'\''`) + "'"
 }
 
 // ReadFile 整个读入(小文件场景,UI 预览用)。
