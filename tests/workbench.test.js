@@ -180,20 +180,42 @@ test('运行时间格式化:天/小时/分三档 + 空值回落', () => {
 
 // ---------- 渲染标记与事件绑定的结构不变量 ----------
 
-test('内嵌与弹窗两套形态都渲染了 mkfile/paste/dropzone/uploads 容器', () => {
-  for (const id of ['ftp-mkfile', 'ftp-paste', 'ftp-dropzone', 'ftp-uploads']) {
+test('内嵌与弹窗两套形态都渲染了操作栏/路径行/拖拽提示容器', () => {
+  for (const id of ['ftp-actionbar', 'ftp-path', 'ftp-dropzone', 'ftp-uploads', 'ftp-fileinput']) {
     const n = (APP.match(new RegExp('id="' + id + '"', 'g')) || []).length;
     assert.ok(n >= 2, id + ' 只出现 ' + n + ' 次,两套形态都应渲染');
   }
+  // 旧的分散工具栏(图标栏)已并入常显操作栏
+  assert.strictEqual(APP.indexOf('ftp-iconbar'), -1, '旧图标栏应已移除');
 });
 
-test('mkfile/paste/dropzone 三个控件在绑定段里都接上了真函数', () => {
+test('操作栏走事件委托进 runFtpAct,拖拽区挂在文件列表上', () => {
   const bind = slice("var refreshBtn = el('ftp-refresh')", '建立 SFTP 会话');
-  assert.ok(bind.includes("el('ftp-mkfile')"), 'mkfile 按钮未被引用');
-  assert.ok(bind.includes('ftpMkfile()'), 'mkfile 按钮未接 ftpMkfile');
-  assert.ok(bind.includes("el('ftp-paste')"), 'paste 按钮未被引用');
-  assert.ok(bind.includes('ftpPaste()'), 'paste 按钮未接 ftpPaste');
-  assert.ok(bind.includes("bindFtpDropzone(el('ftp-dropzone'))"), 'dropzone 未接 bindFtpDropzone');
+  assert.ok(bind.includes("el('ftp-actionbar')"), '操作栏未被引用');
+  assert.ok(bind.includes('runFtpAct(b.dataset.act, b.dataset.path)'),
+    '操作栏按钮应统一走 runFtpAct,与右键菜单同源');
+  assert.ok(bind.includes("bindFtpDropzone(el('ftp-body'))"),
+    '拖拽区应挂在文件列表上(收成一行提示后不再单独占块)');
+  // 新建/粘贴/上传不再各自绑一次,统一由委托分发
+  assert.strictEqual(bind.includes("el('ftp-mkfile')"), false, '旧分散按钮应已移除');
+  assert.strictEqual(bind.includes("el('ftp-paste')"), false, '旧分散按钮应已移除');
+});
+
+test('操作栏含成对的 复制/剪切/粘贴,并按下文正确启停', () => {
+  const bar = slice('function ftpActionBarHtml(nSel, ftp) {', '// 右键菜单:空白区');
+  for (const act of ['copy', 'cut', 'paste']) {
+    assert.ok(bar.includes('data-act="' + act + '"'), '操作栏缺少 ' + act);
+  }
+  assert.ok(/data-act="paste"' \+ dis\(hasClip\)/.test(bar), '粘贴应随剪贴板有无启停');
+  assert.ok(/data-act="copy"' \+ dis\(nSel > 0\)/.test(bar), '复制应随选中数启停');
+});
+
+test('复制/剪切后会重渲染,让粘贴按钮立刻变可用', () => {
+  const dispatch = slice('function runFtpAct(act, path) {', '// 粘贴到指定目录');
+  assert.ok(/act === 'copy'\) \{ if \(sel.length\) \{ ftp.clip = \{ mode: 'copy', paths: sel \}; renderFtp\(\); \} \}/.test(dispatch),
+    '复制后应 renderFtp,否则操作栏的粘贴不会点亮');
+  assert.ok(/act === 'cut'\) \{ if \(sel.length\) \{ ftp.clip = \{ mode: 'cut', paths: sel \}; renderFtp\(\); \} \}/.test(dispatch),
+    '剪切后应 renderFtp');
 });
 
 test('bindFtpDropzone 完整处理四个拖拽事件', () => {
@@ -215,7 +237,7 @@ test('上传走 XHR,旧的 fetch 上传路径已移除', () => {
   assert.ok(!body.includes("fetch('/api/sftp/upload'"), '旧 fetch 上传路径仍存在');
 });
 
-test('编辑器:Tab 缩进/Ctrl+S/未保存提醒/行号 都接到了真实 DOM 事件', () => {
+test('编辑器:Tab 缩进/Ctrl+S/未保存提醒/行号槽 都接到真实 DOM 事件', () => {
   const body = slice('function openFtpEditor(path, content, size) {', 'function showFtpEditorErr(');
   assert.ok(body.includes("'keydown'"), '编辑器未监听 keydown');
   assert.ok(body.includes("e.key === 'Tab'"), '未处理 Tab');
@@ -223,7 +245,23 @@ test('编辑器:Tab 缩进/Ctrl+S/未保存提醒/行号 都接到了真实 DOM 
   assert.ok(body.includes('applyIndent('), '未调用 applyIndent');
   assert.ok(body.includes('beforeunload'), '未加刷新页面的未保存提醒');
   assert.ok(body.includes('ftp-edit-gutter'), '无行号槽位');
+  assert.ok(body.includes("textarea.addEventListener('scroll'"), '行号槽未跟随滚动,滚动后会与正文错位');
   assert.ok(body.includes('setRangeText'), '未用 setRangeText 保持光标位置');
+});
+
+// 回退说明:曾用 CodeMirror 做语法高亮,但那份脚本 824KB(203KB gzip),
+// 占首屏资源一半以上且每次开页面都要解析,故回退。护栏防止它被重新引进来。
+test('未引入 CodeMirror 等重型编辑器依赖', () => {
+  assert.ok(!/CodeMirror/.test(APP.replace(/\/\/[^\n]*/g, '')),
+    'app.js 里仍有 CodeMirror 代码(注释除外)');
+  const html = fs.readFileSync(path.join(__dirname, '..', 'assets', 'index.html'), 'utf8');
+  assert.ok(!/codemirror/i.test(html), 'index.html 仍在加载 codemirror 资源');
+  for (const f of ['codemirror.js', 'codemirror.css']) {
+    assert.ok(!fs.existsSync(path.join(__dirname, '..', 'assets', 'vendor', f)),
+      'vendor 目录里仍有 ' + f);
+  }
+  const css = fs.readFileSync(path.join(__dirname, '..', 'assets', 'css', 'app.css'), 'utf8');
+  assert.ok(!/cmhost|cm-s-material/.test(css), 'CSS 里仍有 CodeMirror 残留样式');
 });
 
 test('ftpList 换目录会调用 filterStaleSelection 清理失效选中', () => {
@@ -277,7 +315,7 @@ test('复制后清选区并回焦(避免选区残留吃掉下一次 Ctrl+C)', ()
 // ---------- 对齐 komari 的文件管理布局 ----------
 
 test('文件行是两行式结构:图标 + 名称/元信息堆叠 + 悬停操作', () => {
-  const body = slice('function ftpItemHtml(', 'function ftpIconbarHtml(');
+  const body = slice('function ftpItemHtml(', 'function ftpActionBarHtml(');
   assert.ok(body.includes('ftp-item-icon'), '缺少图标槽');
   assert.ok(body.includes('ftp-item-main'), '缺少名称/元信息堆叠容器');
   assert.ok(body.includes('ftp-item-name'), '缺少名称');
@@ -285,12 +323,27 @@ test('文件行是两行式结构:图标 + 名称/元信息堆叠 + 悬停操作
   assert.ok(body.includes('ftp-item-more'), '缺少悬停操作区');
 });
 
-test('图标工具栏含 komari 的那组动作(新建文件/文件夹/上传/下载/重命名/删除)', () => {
-  const bar = slice('function ftpIconbarHtml(nSel) {', 'function ftpContextBlankItems() {');
-  for (const act of ['mkfile', 'newdir', 'upload', 'download', 'rename', 'del']) {
-    assert.ok(bar.includes('data-act="' + act + '"'), '工具栏缺少 ' + act);
+test('行内动作是文字按钮(下载/编辑/重命名/权限/删除),不再是无标签图标', () => {
+  const body = slice('function ftpItemHtml(', 'function ftpActionBarHtml(');
+  for (const [act, label] of [['download', '下载'], ['edit', '编辑'], ['rename', '重命名'], ['attrs', '权限'], ['del', '删除']]) {
+    const re = new RegExp('data-act="' + act + '"[^>]*>' + label + '<');
+    assert.ok(re.test(body), '缺少 ' + label + ' 文字按钮');
   }
-  assert.ok(bar.includes('sep'), '工具栏缺少分组分隔线');
+  // 不该再有纯图标按钮(编辑/重命名/权限/删除 之前的 ✎🔑🗑)
+  assert.strictEqual(/data-act="(rename|attrs|del)"[^>]*>(✎|🔑|🗑)</.test(body), false,
+    '行内动作应已改为文字');
+  // 目录和超 1 MiB 文件禁用编辑
+  assert.ok(body.includes('目录或超过 1 MiB,不可在线编辑'), '缺少编辑禁用说明');
+});
+
+test('操作栏含 komari 的那组动作,并按组分隔', () => {
+  const bar = slice('function ftpActionBarHtml(nSel, ftp) {', '// 右键菜单:空白区');
+  for (const act of ['mkfile', 'newdir', 'upload', 'download', 'edit', 'rename', 'attrs', 'del']) {
+    assert.ok(bar.includes('data-act="' + act + '"'), '操作栏缺少 ' + act);
+  }
+  assert.ok(bar.includes('sep'), '操作栏缺少分组分隔线');
+  // 刷新只在标题栏留一份,操作栏里不能再来一个
+  assert.strictEqual(bar.includes('data-act="refresh"'), false, '刷新按钮重复了');
 });
 
 test('右键菜单分空白区与文件两级,动作集合与 komari 对齐', () => {
@@ -298,21 +351,628 @@ test('右键菜单分空白区与文件两级,动作集合与 komari 对齐', ()
   for (const act of ['mkfile', 'newdir', 'upload', 'paste', 'refresh']) {
     assert.ok(blank.includes(act), '空白区菜单缺少 ' + act);
   }
-  const file = slice('function ftpContextFileItems(', 'function showFtpContext(x, y, isBlank) {');
-  for (const act of ['download', 'copy', 'path', 'cut', 'paste', 'rename', 'del']) {
+  // 文件/目录分流 + 计数标签 + 权限项 + 目录专属的粘贴到此目录
+  const file = slice('function ftpContextFileItems(path) {', 'function showFtpContext(x, y, isBlank, path) {');
+  for (const act of ['download', 'copy', 'path', 'cut', 'paste-into', 'rename', 'del', 'attrs', 'open', 'opendir']) {
     assert.ok(file.includes(act), '文件菜单缺少 ' + act);
   }
+  assert.ok(file.includes('isDir'), '文件菜单未按目录/文件分流');
+  assert.ok(/\' \+ \(n > 1 \?/.test(file), '缺少多选计数标签');
+  assert.ok(file.includes('sepBefore'), '缺少分组分隔线');
+  assert.ok(file.includes('danger: true'), '删除项未标为危险动作');
 });
 
 test('文件管理器支持 F2 重命名与内联重命名输入框', () => {
   const body = slice("var body = el('ftp-body')", 'function ftpItemHtml(');
   assert.ok(body.includes("'F2'"), '未处理 F2 重命名');
-  const rename = slice('function ftpRename(path) {', 'function ftpDelete(');
+  const rename = slice('function ftpRename(path) {', 'function ftpUploadFiles(');
   assert.ok(rename.includes('ftp-rename-input'), '内联重命名输入框缺失');
 });
 
 test('空白区/文件两套右键入口都接上,且列表区有独立的空白右键', () => {
   const body = slice("var body = el('ftp-body')", 'function ftpItemHtml(');
   assert.ok(body.includes('showFtpContext(e.clientX, e.clientY, true)'), '未挂空白区菜单');
-  assert.ok(body.includes('showFtpContext(e.clientX, e.clientY, false)'), '未挂文件菜单');
+  // 文件右键必须把命中路径传下去,否则菜单无法按目录/文件分流
+  assert.ok(body.includes('showFtpContext(e.clientX, e.clientY, false, p)'), '未挂文件菜单或未传路径');
+});
+
+// ---------- 新建文件/目录:必须真实定义且走行内输入行 ----------
+
+test('ftpNewdir 已定义并走 mkdir 端点(带 token)', () => {
+  const def = slice('function ftpNewdir(', 'function ftpList(dir) {');
+  assert.ok(def.includes('/api/sftp/mkdir'), 'ftpNewdir 未调用 mkdir 端点');
+  assert.ok(def.includes('encodeURIComponent'), 'token 未编码');
+});
+
+test('新建文件/目录走行内输入行(ftp-create-row),不再用 prompt 弹窗', () => {
+  const r = slice('function renderFtp() {', 'function ftpItemHtml(');
+  assert.ok(r.includes('ftp-create-row'), 'renderFtp 未渲染行内新建行');
+  const mk = slice('function ftpMkfile() {', 'function ftpList(dir) {');
+  assert.ok(!/prompt\(/.test(mk), 'mkfile/newdir 仍在用 prompt');
+  assert.ok(mk.includes("ftpStartCreate('file')"), 'mkfile 未接行内新建');
+  assert.ok(mk.includes("ftpStartCreate('dir')"), 'newdir 未接行内新建');
+});
+
+// 行为级:ftpStartCreate/ftpCommitCreate 走 vm sandbox 真实执行,断言端点与 payload。
+// 只断言字符串出现的测试挡不住 dir/file 分支被写反,所以这里必须真的跑代码。
+function createSandbox() {
+  const calls = [];
+  const input = { value: '' };
+  const ftpRef = { token: 'tok/1', cwd: '/srv/app', createMode: null };
+  const sandbox = {
+    state: { get ftp() { return ftpRef; }, set ftp(v) {} },
+    el: (id) => (id === 'ftp-create-input' ? input : null),
+    renderFtp: () => calls.push('renderFtp'),
+    ftpList: () => calls.push('ftpList'),
+    showFtpErr: (m) => calls.push('err:' + m),
+    ftpApi: (method, url, body) => { calls.push({ method, url, body }); return Promise.resolve({}); }
+  };
+  const src = [
+    slice('function ftpStartCreate(kind) {', 'function ftpMkfile() {'),
+    slice('function ftpMkfile() {', 'function ftpList(dir) {')
+  ].join('\n');
+  const sb = run(src, sandbox);
+  return { sb, calls, input, ftpRef };
+}
+
+const apiCalls = (t) => t.calls.filter((c) => c && c.method);
+
+test('ftpMkfile 走行内新建:进入 file 模式并重渲染', () => {
+  const t = createSandbox();
+  t.sb.ftpMkfile();
+  assert.strictEqual(t.ftpRef.createMode, 'file', 'mkfile 未进入 file 模式');
+  assert.deepStrictEqual(t.calls, ['renderFtp'], '未重渲染出行内输入行');
+});
+
+test('ftpNewdir 走行内新建:进入 dir 模式并重渲染', () => {
+  const t = createSandbox();
+  t.sb.ftpNewdir();
+  assert.strictEqual(t.ftpRef.createMode, 'dir', 'newdir 未进入 dir 模式');
+  assert.deepStrictEqual(t.calls, ['renderFtp'], '未重渲染出行内输入行');
+});
+
+test('ftpNewdir 提交打到 mkdir 端点,路径拼在当前目录下', () => {
+  const t = createSandbox();
+  t.sb.ftpNewdir();
+  t.input.value = 'logs';
+  t.sb.ftpCommitCreate();
+  const api = apiCalls(t);
+  assert.strictEqual(api.length, 1, '应只发一次请求');
+  assert.strictEqual(api[0].url, '/api/sftp/mkdir?token=tok%2F1', '端点是 ' + api[0].url);
+  assert.strictEqual(api[0].body.path, '/srv/app/logs', '目标路径错误: ' + api[0].body.path);
+  assert.strictEqual(t.ftpRef.createMode, null, '提交后未清 createMode');
+});
+
+test('ftpMkfile 提交打到 mkfile 端点,不带 mkdir', () => {
+  const t = createSandbox();
+  t.sb.ftpMkfile();
+  t.input.value = 'a.txt';
+  t.sb.ftpCommitCreate();
+  const api = apiCalls(t);
+  assert.strictEqual(api.length, 1, '应只发一次请求');
+  assert.strictEqual(api[0].url, '/api/sftp/mkfile?token=tok%2F1', '端点是 ' + api[0].url);
+  assert.strictEqual(api[0].body.path, '/srv/app/a.txt', '目标路径错误: ' + api[0].body.path);
+});
+
+test('新建名校验:拒绝含 / 与 .. 和空名,一律不发请求', () => {
+  for (const bad of ['a/b', '..', '.', 'a\\b', '   ']) {
+    const t = createSandbox();
+    t.sb.ftpMkfile();
+    t.input.value = bad;
+    t.sb.ftpCommitCreate();
+    assert.strictEqual(apiCalls(t).length, 0, bad + ' 仍发出了请求');
+    assert.strictEqual(t.ftpRef.createMode, 'file', bad + ' 被拒绝后应保留输入行,不该静默关闭');
+  }
+});
+
+test('取消新建:清 createMode 且不发请求', () => {
+  const t = createSandbox();
+  t.sb.ftpNewdir();
+  t.calls.length = 0;
+  t.sb.ftpCancelCreate();
+  assert.strictEqual(t.ftpRef.createMode, null);
+  assert.strictEqual(apiCalls(t).length, 0);
+  assert.deepStrictEqual(t.calls, ['renderFtp'], '取消后应重渲染回列表');
+});
+
+test('工具栏/右键的新建动作都接到已定义函数(runFtpAct 无断链)', () => {
+  const act = slice('function runFtpAct(act, path) {', 'function toggleFtpSelect(');
+  for (const m of act.matchAll(/ftp([A-Za-z]+)\(/g)) {
+    const name = 'ftp' + m[1];
+    assert.ok(APP.includes('function ' + name + '('), name + ' 被调用但未定义');
+  }
+});
+
+// ---------- 拖拽移动 / 权限对话框 / 菜单分流的行为级测试 ----------
+
+// isInvalidMove:源等于目标、或目标在源内部 → 非法
+test('isInvalidMove 识别自移与移进自身子树', () => {
+  const sb = run(slice('function isInvalidMove(source, dest) {', 'function toggleFtpSelect('));
+  assert.strictEqual(sb.isInvalidMove('/a/b', '/a/b'), true, '同路径应非法');
+  assert.strictEqual(sb.isInvalidMove('/a/b', '/a'), true, '移回父目录 = 原地不动');
+  assert.strictEqual(sb.isInvalidMove('/a', '/a/sub'), true, '移进自身子树应非法');
+  assert.strictEqual(sb.isInvalidMove('/a/b', '/c'), false, '正常移动应合法');
+  assert.strictEqual(sb.isInvalidMove('/a/b', '/a/c'), false, '同级改名应合法');
+  assert.strictEqual(sb.isInvalidMove('/a', '/ab'), false, '前缀相近的兄弟目录不应误判');
+  assert.strictEqual(sb.isInvalidMove('', '/a'), true, '空源应非法');
+  assert.strictEqual(sb.isInvalidMove('/a', ''), true, '空目标应非法');
+});
+
+// symToOctal:符号权限串回填成八进制
+test('symToOctal 把符号权限串转成八进制', () => {
+  const sb = run(slice('function symToOctal(sym) {', '// CSS.escape 的兜底'));
+  assert.strictEqual(sb.symToOctal('-rw-r--r--'), '644');
+  assert.strictEqual(sb.symToOctal('drwxr-xr-x'), '755');
+  assert.strictEqual(sb.symToOctal('-rwxr-xr-x'), '755');
+  assert.strictEqual(sb.symToOctal('-rw-------'), '600');
+  assert.strictEqual(sb.symToOctal('-rwxrwxrwx'), '777');
+  assert.strictEqual(sb.symToOctal('-rwsr-xr-x'), '755', 'setuid 的 s 同时代表 x 已置位');
+  assert.strictEqual(sb.symToOctal('-rwSr--r--'), '644', '大写 S 表示 x 未置位');
+  assert.strictEqual(sb.symToOctal('-rwxr-xr-t'), '755', 'sticky 的 t 同时代表 x 已置位');
+  assert.strictEqual(sb.symToOctal(''), '', '空串回落空');
+  assert.strictEqual(sb.symToOctal('rw-r--r--'), '', '长度不足回落空');
+});
+
+// 权限对话框:字段齐全,走 chmod + chown 两个端点,前端先自校验
+test('权限对话框含 mode/owner/group 三个字段并接到 chmod + chown', () => {
+  const body = slice('function ftpAttrs(path) {', 'function showFtpAttrsErr(');
+  assert.ok(body.includes('ftp-attrs-mode'), '缺少 mode 字段');
+  assert.ok(body.includes('ftp-attrs-owner'), '缺少 owner 字段');
+  assert.ok(body.includes('ftp-attrs-group'), '缺少 group 字段');
+  assert.ok(body.includes('/api/sftp/chmod'), '未调用 chmod 端点');
+  assert.ok(body.includes('/api/sftp/chown'), '未调用 chown 端点');
+  // 前端预校验,避免明显非法值打到服务端
+  assert.ok(/\^\[0-7\]\{3,4\}\$/.test(body), 'mode 未做八进制校验');
+  assert.ok(body.includes('A-Za-z0-9._-'), 'owner/group 未做字符白名单校验');
+});
+
+// 拖拽移动:从空白区拖到目录用 /api/sftp/move,且过滤非法目标
+test('拖拽移动走 move 端点并过滤非法目标', () => {
+  const body = slice('function ftpMoveTo(dir) {', 'function bindFtpMarquee(body) {');
+  assert.ok(body.includes('/api/sftp/move'), '未调用 move 端点');
+  assert.ok(body.includes('isInvalidMove('), '未过滤非法移动目标');
+  assert.ok(body.includes('encodeURIComponent(ftp.token)'), 'token 未编码');
+});
+
+// 框选:真正拖出距离才启动,单击语义不受影响
+test('框选只在拖出 >3px 后启动,并清理事件与选区条', () => {
+  const body = slice('function bindFtpMarquee(body) {', 'function ftpItemHtml(');
+  assert.ok(body.includes('< 3'), '未设最小拖动阈值');
+  assert.ok(body.includes("addEventListener('mousemove'"), '未监听 mousemove');
+  assert.ok(body.includes("removeEventListener('mousemove'"), '未解绑 mousemove');
+  assert.ok(body.includes('ftp-marquee'), '未绘制选区条');
+});
+
+// ---------- 面板开合必须触发终端重排 ----------
+
+test('重排函数:调用活动标签的 fitHandler 并同步远端行列数', () => {
+  const sent = [];
+  const t = {
+    id: 'tab1',
+    term: {},
+    fit: { fit: () => sent.push('fit.fit') },
+    fitHandler: () => sent.push('fitHandler'),
+    ws: { readyState: 1, send: (m) => sent.push('send:' + m) }
+  };
+  const sb = run(slice('function refitActiveTerminal() {', 'function toggleCmdPane() {'), {
+    activeTab: () => t,
+    state: { activeTabId: 'tab1' }
+  });
+  sb.refitActiveTerminal();
+  assert.ok(sent.indexOf('fitHandler') >= 0, '应调用 fitHandler(它会 fit 并同步行列数)');
+  assert.ok(sent.indexOf('fit.fit') < 0, '有 fitHandler 时不该再单独调 fit.fit');
+});
+
+test('重排函数:没有 fitHandler 时退回直接 fit', () => {
+  const sent = [];
+  const sb = run(slice('function refitActiveTerminal() {', 'function toggleCmdPane() {'), {
+    activeTab: () => ({ fit: { fit: () => sent.push('fit.fit') } })
+  });
+  sb.refitActiveTerminal();
+  assert.deepStrictEqual(sent, ['fit.fit']);
+});
+
+test('重排函数:没有活动标签时静默返回,不抛异常', () => {
+  const sb = run(slice('function refitActiveTerminal() {', 'function toggleCmdPane() {'), {
+    activeTab: () => null
+  });
+  assert.doesNotThrow(() => sb.refitActiveTerminal());
+});
+
+test('命令板开合会重排终端(回归:首次点开画布不缩,右侧被裁)', () => {
+  // 根因:命令板展开把终端列从 896px 缩到 636px,但 xterm 画布仍是 873px,
+  // 右边的 237px 被容器裁掉。必须每次开合都重排。
+  assert.ok(/if \(show\) renderCmdPane\(\);\s*refitActiveTerminal\(\);/.test(APP),
+    'toggleCmdPane 必须调用 refitActiveTerminal');
+});
+
+test('搜索条与资源条开合同样重排终端(同一类缺陷)', () => {
+  const search = APP.match(/function toggleSearch\(\) \{([\s\S]*?)\n  \}/);
+  const mon = APP.match(/function toggleMonitor\(\) \{([\s\S]*?)\n  \}/);
+  assert.ok(search && /refitActiveTerminal\(\)/.test(search[1]), 'toggleSearch 应重排');
+  assert.ok(mon && /refitActiveTerminal\(\)/.test(mon[1]), 'toggleMonitor 应重排');
+});
+
+test('切标签复用同一个重排函数,不再内联 fit', () => {
+  assert.ok(APP.indexOf('refitActiveTerminal();\n      tab.term.focus();') > 0,
+    'activateTab 应复用 refitActiveTerminal');
+});
+
+// ---------- 终端选择器:＋ 终端 选别的机器 ----------
+
+function pickerSandbox(conns, tabs) {
+  const captured = { html: '' };
+  const calls = [];
+  const scr = { remove: () => calls.push('removeScreen'), addEventListener: () => {}, querySelectorAll: () => [] };
+  const byId = { 'pick-cancel': { addEventListener() {} }, 'pick-home': { addEventListener() {} } };
+  const sandbox = {
+    state: { conns, tabs },
+    el: (id) => (id === 'term-pick-screen' ? scr : byId[id] || null),
+    app: { appendChild: () => calls.push('appendChild') },
+    esc: (x) => String(x == null ? '' : x),
+    document: {
+      createElement: () => {
+        const node = { firstChild: {} };
+        Object.defineProperty(node, 'innerHTML', {
+          get: () => captured.html, set: (v) => { captured.html = v; }
+        });
+        return node;
+      }
+    },
+    specFromConn: (c) => ({ host: c.host, port: c.port, user: c.user }),
+    activateTab: (id) => calls.push({ activate: id }),
+    addTab: (spec) => calls.push({ add: spec.host, user: spec.user }),
+    renderHome: () => calls.push('renderHome')
+  };
+  const src = slice('function findDuplicateTab(spec) {', 'var tabSeq = 0;');
+  const sb = run(src, sandbox);
+  return { sb, calls, captured };
+}
+
+test('终端选择器:列出全部已保存连接,带 user@host:port', () => {
+  const t = pickerSandbox([
+    { id: 'a', name: '生产', host: '10.0.0.1', port: 22, user: 'root', authType: 'key' },
+    { id: 'b', name: '测试', host: '10.0.0.2', port: 2222, user: 'deploy', authType: 'password' }
+  ], []);
+  t.sb.openTerminalPicker();
+  const html = t.captured.html;
+  assert.ok(html.indexOf('生产') > 0, '缺少第一台的名称');
+  assert.ok(html.indexOf('测试') > 0, '缺少第二台的名称');
+  assert.ok(html.indexOf('root@10.0.0.1:22') > 0, '缺少第一台的 user@host:port');
+  assert.ok(html.indexOf('deploy@10.0.0.2:2222') > 0, '缺少第二台的 user@host:port');
+});
+
+test('终端选择器:没有已保存连接时给出引导文案,不是空面板', () => {
+  const t = pickerSandbox([], []);
+  t.sb.openTerminalPicker();
+  assert.ok(t.captured.html.indexOf('还没有保存的连接') > 0, '缺引导文案');
+});
+
+test('终端选择器:名称留空时回退显示主机名', () => {
+  const t = pickerSandbox([{ id: 'a', name: '', host: '10.0.0.9', port: 22, user: 'root' }], []);
+  t.sb.openTerminalPicker();
+  assert.ok(t.captured.html.indexOf('10.0.0.9') > 0, '应回退到主机名');
+});
+
+test('终端选择器:同一台机器已开标签则判定重复(聚焦而不重连)', () => {
+  const t = pickerSandbox([], [{ id: 'tab7', spec: { host: '10.0.0.1', port: 22, user: 'root' } }]);
+  const dup = t.sb.findDuplicateTab({ host: '10.0.0.1', port: 22, user: 'root' });
+  assert.ok(dup, '同机同用户应判定为重复');
+  assert.strictEqual(dup.id, 'tab7');
+});
+
+test('终端选择器:端口缺省按 22 归一,未填与 :22 视为同一台', () => {
+  const t = pickerSandbox([], [{ id: 't1', spec: { host: 'h', port: 22, user: 'root' } }]);
+  assert.ok(t.sb.findDuplicateTab({ host: 'h', user: 'root' }), '未填端口应等同 22');
+  const t2 = pickerSandbox([], [{ id: 't2', spec: { host: 'h', user: 'root' } }]);
+  assert.ok(t2.sb.findDuplicateTab({ host: 'h', port: 22, user: 'root' }), '缺省应双向归一');
+});
+
+test('终端选择器:不同用户/端口/主机都不算重复', () => {
+  const t = pickerSandbox([], [{ id: 't1', spec: { host: 'h', port: 22, user: 'root' } }]);
+  assert.strictEqual(t.sb.findDuplicateTab({ host: 'h', port: 22, user: 'deploy' }), null, '不同用户不应判重');
+  assert.strictEqual(t.sb.findDuplicateTab({ host: 'h', port: 2222, user: 'root' }), null, '不同端口不应判重');
+  assert.strictEqual(t.sb.findDuplicateTab({ host: 'other', port: 22, user: 'root' }), null, '不同主机不应判重');
+});
+
+test('顶栏 ＋ 终端 绑定的是选择器,不是复制当前主机', () => {
+  assert.ok(APP.indexOf("el('btn-newtab').addEventListener('click', openTerminalPicker)") > 0,
+    '＋ 终端 应打开选择器');
+  const oldCopy = APP.match(/el\('btn-newtab'\)\.addEventListener\('click', function \(\) \{\s*var t = activeTab\(\);/);
+  assert.strictEqual(oldCopy, null, '不应再复制当前标签的 spec');
+});
+
+test('命令板:存储写入失败时保存报错且不关对话框', () => {
+  const m = APP.match(/function saveCmdStore\(store\) \{([\s\S]*?)\n  \}/);
+  assert.ok(m, '找不到 saveCmdStore');
+  assert.ok(/return true/.test(m[1]) && /return false/.test(m[1]),
+    'saveCmdStore 必须在成功与失败时分别回传,不能静默吞掉');
+  assert.ok(APP.indexOf('if (!setCmdsFor(spec, list))') > 0,
+    '保存流程必须检查 setCmdsFor 的返回值');
+});
+
+
+// ---------- 递归搜索:请求参数与结果渲染 ----------
+
+function searchSandbox() {
+  const calls = [];
+  const ftpRef = { token: 'tok/1', cwd: '/srv/app', entries: [], selected: {},
+    filter: 'nginx', searchContent: false, searchCase: false, searching: false, searchResult: null };
+  const sandbox = {
+    state: { get ftp() { return ftpRef; } },
+    renderFtp: () => calls.push('renderFtp'),
+    showFtpErr: (m) => calls.push('err:' + m),
+    ftpApi: (method, url, body) => { calls.push({ method, url, body }); return Promise.resolve({ matches: [] }); },
+    esc: (x) => String(x == null ? '' : x),
+    encodeURIComponent,
+    ftpList: () => calls.push('ftpList')
+  };
+  const src = slice('function ftpRunSearch() {', 'function toggleFtpSelect(');
+  const sb = run(src, sandbox);
+  return { sb, calls, ftpRef };
+}
+
+test('搜索:请求带上 token/path/q 并默认关闭内容与大小写', () => {
+  const t = searchSandbox();
+  t.sb.ftpRunSearch();
+  const api = t.calls.filter((c) => c && c.method);
+  assert.strictEqual(api.length, 1, '应发一次请求');
+  assert.strictEqual(api[0].method, 'GET');
+  assert.ok(api[0].url.indexOf('/api/sftp/search?token=tok%2F1') === 0, 'token 未编码: ' + api[0].url);
+  assert.ok(api[0].url.indexOf('path=%2Fsrv%2Fapp') > 0, 'path 未编码: ' + api[0].url);
+  assert.ok(api[0].url.indexOf('q=nginx') > 0, 'q 缺失: ' + api[0].url);
+  assert.ok(api[0].url.indexOf('content=0') > 0, 'content 默认应为 0');
+  assert.ok(api[0].url.indexOf('case=0') > 0, 'case 默认应为 0');
+});
+
+test('搜索:勾选内容与大小写后参数随之变化', () => {
+  const t = searchSandbox();
+  t.ftpRef.searchContent = true;
+  t.ftpRef.searchCase = true;
+  t.sb.ftpRunSearch();
+  const url = t.calls.filter((c) => c && c.method)[0].url;
+  assert.ok(url.indexOf('content=1') > 0, 'content 未置 1: ' + url);
+  assert.ok(url.indexOf('case=1') > 0, 'case 未置 1: ' + url);
+});
+
+test('搜索:搜索词为空时不发请求,给出提示', () => {
+  const t = searchSandbox();
+  t.ftpRef.filter = '   ';
+  t.sb.ftpRunSearch();
+  assert.strictEqual(t.calls.filter((c) => c && c.method).length, 0, '空词不应发请求');
+  assert.ok(t.calls.some((c) => String(c).indexOf('err:') === 0), '空词应提示');
+});
+
+test('搜索:搜索中重复触发被忽略,结果回来后才放行', () => {
+  const t = searchSandbox();
+  t.sb.ftpRunSearch();
+  const first = t.calls.filter((c) => c && c.method).length;
+  assert.strictEqual(first, 1);
+  // 此时 searching=true(请求已发出未回调),再点不应重复发
+  t.sb.ftpRunSearch();
+  assert.strictEqual(t.calls.filter((c) => c && c.method).length, 1, '搜索中不应重复发请求');
+});
+
+test('搜索结果渲染:标注截断与超时,并输出 path:line', () => {
+  const t = searchSandbox();
+  const html = t.sb.ftpSearchResultHtml({
+    matches: [
+      { path: '/etc/nginx.conf', name: 'nginx.conf', isDir: false, size: 10, line: 0, text: '' },
+      { path: '/etc/site.conf', name: 'site.conf', isDir: false, size: 20, line: 42, text: 'server_name x;' }
+    ],
+    limited: true, timedOut: true
+  });
+  assert.ok(html.indexOf('找到 2 条') > 0, '缺少计数');
+  assert.ok(html.indexOf('截断') > 0, '缺少截断提示');
+  assert.ok(html.indexOf('超时') > 0, '缺少超时提示');
+  assert.ok(html.indexOf('/etc/site.conf:42') > 0, '缺 path:line');
+});
+
+test('搜索结果渲染:零命中显示空态而不是空白', () => {
+  const t = searchSandbox();
+  const html = t.sb.ftpSearchResultHtml({ matches: [], limited: false, timedOut: false });
+  assert.ok(html.indexOf('找到 0 条') > 0, '缺计数');
+  assert.ok(html.indexOf('没有匹配') > 0, '缺空态文案');
+});
+
+test('搜索结果渲染:入参缺失不抛异常', () => {
+  const t = searchSandbox();
+  for (const bad of [null, undefined, {}, { matches: null }]) {
+    const html = t.sb.ftpSearchResultHtml(bad);
+    assert.ok(typeof html === 'string' && html.length > 0, JSON.stringify(bad) + ' 应渲染出内容');
+  }
+});
+
+test('搜索:结果按 HTML 转义,不注入标记', () => {
+  const t = searchSandbox();
+  const sandbox = run(slice('function ftpRunSearch() {', 'function toggleFtpSelect('), {
+    state: { ftp: {} },
+    esc: (x) => String(x == null ? '' : x).replace(/[&<>"']/g, (c) =>
+      ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
+  });
+  const html = sandbox.ftpSearchResultHtml({
+    matches: [{ path: '/x/<img src=x onerror=alert(1)>', name: '<b>bad</b>', line: 1, text: '<script>' }],
+    limited: false, timedOut: false
+  });
+  assert.ok(html.indexOf('<img') < 0, '未转义 img 标签');
+  assert.ok(html.indexOf('<script>') < 0, '未转义 script 标签');
+  assert.ok(html.indexOf('&lt;img') > 0, '应转义为实体');
+});
+
+// ---------- 命令板:localStorage 存储 + 直接执行语义 ----------
+
+// 命令板必须追加回车,否则单行命令只填进 shell 输入行不执行。
+function cmdSandbox(opts) {
+  opts = opts || {};
+  const sent = [];
+  const ls = {};
+  const ws = { readyState: 1, send: (d) => sent.push(d) };
+  const tab = { id: 'tab1', spec: { host: 'h', user: 'u', port: 22 }, ws: ws,
+    term: { clearSelection: () => {}, focus: () => {} } };
+  const sandbox = {
+    WebSocket: { OPEN: 1 },
+    state: { activeTabId: 'tab1', tabs: opts.tabs || [tab] },
+    localStorage: {
+      getItem: (k) => (k in ls ? ls[k] : null),
+      setItem: (k, v) => { ls[k] = String(v); },
+      removeItem: (k) => { delete ls[k]; }
+    },
+    setStatus: (m) => sent.push('status:' + m),
+    activeTab: () => (sandbox.state.tabs.find((t) => t.id === sandbox.state.activeTabId) || null)
+  };
+  const src = slice('var CMD_KEY =', 'function toggleCmdPane() {');
+  const sb = run(src, sandbox);
+  return { sb, sent, ls, sandbox, tab };
+}
+
+test('命令板:单行命令追加回车,直接执行', () => {
+  const t = cmdSandbox();
+  t.sb.sendCommand('df -h');
+  assert.deepStrictEqual(t.sent, ['df -h\r'], '应发 "df -h\\r",实际 ' + JSON.stringify(t.sent));
+});
+
+test('命令板:多行命令归一化成 CR,且只补一个尾部回车', () => {
+  const t = cmdSandbox();
+  t.sb.sendCommand('cd /srv\nls -la\n');
+  assert.deepStrictEqual(t.sent, ['cd /srv\rls -la\r'], '多行应归一化并去掉重复尾回车');
+});
+
+test('命令板:已有尾部 CR 不重复追加', () => {
+  const t = cmdSandbox();
+  t.sb.sendCommand('uptime\r');
+  assert.deepStrictEqual(t.sent, ['uptime\r'], '不应变成 uptime\\r\\r');
+});
+
+test('命令板:空命令不发任何数据', () => {
+  for (const bad of ['', '   ', null, undefined, '\n', '\r\n']) {
+    const t = cmdSandbox();
+    t.sb.sendCommand(bad);
+    assert.strictEqual(t.sent.length, 0, JSON.stringify(bad) + ' 不该发送');
+  }
+});
+
+test('命令板:无活动终端或未连接时给出状态提示,不静默', () => {
+  const noTab = cmdSandbox({ tabs: [] });
+  noTab.sb.sendCommand('ls');
+  assert.strictEqual(noTab.sent.length, 1);
+  assert.ok(String(noTab.sent[0]).startsWith('status:'), '应提示没有活动终端');
+
+  const t = cmdSandbox();
+  t.tab.ws.readyState = 3; // CLOSED
+  t.sb.sendCommand('ls');
+  assert.ok(String(t.sent[0]).startsWith('status:'), '应提示终端未连接');
+});
+
+test('命令板:按 host:port:user 分组存储,互不串台', () => {
+  const t = cmdSandbox();
+  t.sb.setCmdsFor({ host: 'a', user: 'root', port: 22 }, [{ name: 'n', text: 'cmd-a' }]);
+  t.sb.setCmdsFor({ host: 'b', user: 'root', port: 22 }, [{ name: 'n', text: 'cmd-b' }]);
+  assert.strictEqual(JSON.stringify(t.sb.cmdsFor({ host: 'a', user: 'root', port: 22 }).map((c) => c.text)), JSON.stringify(['cmd-a']));
+  assert.strictEqual(JSON.stringify(t.sb.cmdsFor({ host: 'b', user: 'root', port: 22 }).map((c) => c.text)), JSON.stringify(['cmd-b']));
+  assert.strictEqual(JSON.stringify(t.sb.cmdsFor({ host: 'c', user: 'root', port: 22 })), JSON.stringify([]), '未存过的目标应为空');
+});
+
+test('命令板:同一 host 下 user/port 不同也不串台', () => {
+  const t = cmdSandbox();
+  t.sb.setCmdsFor({ host: 'a', user: 'root', port: 22 }, [{ name: 'n', text: 'as-root-22' }]);
+  t.sb.setCmdsFor({ host: 'a', user: 'deploy', port: 22 }, [{ name: 'n', text: 'as-deploy-22' }]);
+  t.sb.setCmdsFor({ host: 'a', user: 'root', port: 2222 }, [{ name: 'n', text: 'as-root-2222' }]);
+  const get = (spec) => JSON.stringify(t.sb.cmdsFor(spec).map((c) => c.text));
+  assert.strictEqual(get({ host: 'a', user: 'root', port: 22 }), JSON.stringify(['as-root-22']));
+  assert.strictEqual(get({ host: 'a', user: 'deploy', port: 22 }), JSON.stringify(['as-deploy-22']));
+  assert.strictEqual(get({ host: 'a', user: 'root', port: 2222 }), JSON.stringify(['as-root-2222']));
+});
+
+test('命令板:端口缺省按 22 归一,同一目标不因缺省分家', () => {
+  const t = cmdSandbox();
+  t.sb.setCmdsFor({ host: 'a', user: 'root' }, [{ name: 'n', text: 'x' }]);
+  assert.strictEqual(JSON.stringify(t.sb.cmdsFor({ host: 'a', user: 'root', port: 22 }).map((c) => c.text)), JSON.stringify(['x']));
+});
+
+test('命令板:条数上限 200,超出部分截断', () => {
+  const t = cmdSandbox();
+  const many = Array.from({ length: 260 }, (_, i) => ({ name: 'n' + i, text: 'c' + i }));
+  t.sb.setCmdsFor({ host: 'a', user: 'root', port: 22 }, many);
+  assert.strictEqual(t.sb.cmdsFor({ host: 'a', user: 'root', port: 22 }).length, 200);
+});
+
+test('命令板:存储损坏时回落空数组,不抛异常', () => {
+  const t = cmdSandbox();
+  t.ls['webssh.cmds.v1'] = '{not json';
+  assert.strictEqual(JSON.stringify(t.sb.cmdsFor({ host: 'a', user: 'root', port: 22 })), JSON.stringify([]));
+  t.ls['webssh.cmds.v1'] = '"a string"';
+  assert.strictEqual(JSON.stringify(t.sb.cmdsFor({ host: 'a', user: 'root', port: 22 })), JSON.stringify([]));
+});
+
+test('命令板:纯 localStorage,不发任何网络请求', () => {
+  const body = slice('var CMD_KEY =', 'function refreshMonitor() {');
+  assert.ok(!/fetch\(/.test(body), '命令板不应发起网络请求');
+  assert.ok(!/XMLHttpRequest/.test(body), '命令板不应使用 XHR');
+});
+
+// 通用护栏:任何"被调用却没定义"的标识符都让测试红。ftpNewdir 就是这么漏出去的。
+test('app.js 没有被调用却未定义的函数(防断链回归)', () => {
+  const stripped = APP
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/'(\\.|[^'\\])*'/g, "''")
+    .replace(/"(\\.|[^"\\])*"/g, '""')
+    .replace(/`(\\.|[^`\\])*`/g, '``')
+    .replace(/\/\/[^\n]*/g, ' ');
+  const defined = new Set([...APP.matchAll(/function\s+([A-Za-z_$][\w$]*)/g)].map((m) => m[1]));
+  const vars = new Set([...stripped.matchAll(/(?:var|let|const)\s+([A-Za-z_$][\w$]*)/g)].map((m) => m[1]));
+  const params = new Set(
+    [...stripped.matchAll(/function\s*\(([^)]*)\)/g)]
+      .flatMap((m) => m[1].split(',').map((s) => s.trim().replace(/=.*$/, '')))
+      .filter(Boolean)
+  );
+  const kw = ['if','for','while','switch','catch','return','typeof','function','new','do','else','try','case',
+    'throw','delete','void','in','of','instanceof'];
+  const builtins = ['String','Number','Boolean','Object','Array','JSON','Math','Date','RegExp','Error','TypeError',
+    'Promise','Map','Set','WeakMap','FormData','XMLHttpRequest','WebSocket','FileReader','Blob','File','URL',
+    'URLSearchParams','DataTransfer','Event','CustomEvent','KeyboardEvent','MutationObserver','IntersectionObserver',
+    'ResizeObserver','Uint8Array','Uint16Array','Uint32Array','ArrayBuffer','TextEncoder','TextDecoder','Proxy',
+    'Reflect','Symbol','BigInt','Intl','Image','Response','Request','Headers','AbortController','DOMException',
+    'alert','confirm','prompt','setTimeout','setInterval','clearTimeout','clearInterval','requestAnimationFrame',
+    'fetch','encodeURIComponent','decodeURIComponent','parseInt','parseFloat','isNaN','isFinite','atob','btoa',
+    'getComputedStyle','matchMedia','structuredClone','queueMicrotask','escape','unescape','Terminal','FitAddon',
+    'SearchAddon','console','document','window','navigator','location','history','localStorage','sessionStorage',
+    'performance','CSS','requestIdleCallback'];
+  const known = new Set([...defined, ...vars, ...params, ...kw, ...builtins]);
+  const called = [...stripped.matchAll(/(?<![.\w$])([A-Za-z_$][\w$]*)\s*\(/g)].map((m) => m[1]);
+  const undef = [...new Set(called)].filter((n) => !known.has(n));
+  assert.deepStrictEqual(undef, [], '存在被调用但未定义的函数: ' + undef.join(', '));
+});
+
+// ---------- 编辑器样式护栏 ----------
+// 历史缺陷:行号槽是普通 div。CSS 少了 white-space:pre,浏览器把换行折叠成空格,
+// 34 行行号渲染成 "1 2 3 4 ... 34" 一整行;少了 flex,槽是块级元素,会跑到文本框
+// 上方而不是并排。这两条只在 CSS 里,JS 测试看不见,单独锁住。
+const CSS = fs.readFileSync(path.join(__dirname, '..', 'assets', 'css', 'app.css'), 'utf8');
+
+function cssRule(selector) {
+  const at = CSS.lastIndexOf(selector + ' {');
+  assert.ok(at >= 0, '找不到 CSS 规则: ' + selector);
+  return CSS.slice(at, CSS.indexOf('}', at));
+}
+
+test('行号槽保留换行且与文本框并排,字号行高一致', () => {
+  const gutter = cssRule('.ftp-edit-gutter');
+  assert.match(gutter, /white-space:\s*pre\b/, '行号槽缺 white-space: pre,换行会被折叠成一行');
+  assert.match(gutter, /flex:\s*0 0 auto/, '行号槽必须固定宽度,不能参与伸缩');
+  assert.match(gutter, /overflow:\s*hidden/, '行号槽必须裁掉溢出');
+
+  const wrap = cssRule('.ftp-edit-wrap');
+  assert.match(wrap, /display:\s*flex/, '.ftp-edit-wrap 必须是 flex,否则行号槽会挤到文本框上方');
+  assert.match(wrap, /align-items:\s*stretch/, '需要 stretch 让行号槽与文本框等高');
+
+  // 行号与正文同行高,滚动时才不会逐渐错位
+  const font = /\n\s*font:\s*([^;]+);/.exec(gutter);
+  assert.ok(font, '行号槽未声明 font');
+  const content = cssRule('.ftp-edit-content');
+  const contentFont = /\n\s*font:\s*([^;]+);/.exec(content);
+  assert.ok(contentFont, '文本框未声明 font');
+  const sizeOf = (v) => v.trim().split('/')[0].trim();
+  const lineOf = (v) => (v.includes('/') ? v.split('/')[1].trim().split(/\s+/)[0] : '');
+  assert.strictEqual(sizeOf(font[1]), sizeOf(contentFont[1]), '行号与正文的字号必须一致');
+  assert.strictEqual(lineOf(font[1]), lineOf(contentFont[1]), '行号与正文的行高必须一致');
 });
