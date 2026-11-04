@@ -1,6 +1,7 @@
 name: release
 
 # 手动触发:Actions → release → Run workflow → 输入 tag(如 v0.2.0)
+# 同名版本已存在时,勾选 overwrite 会删除旧 Release 和 tag,在当前提交上重新发布
 # 产物:GitHub Release 附件
 #   - install.sh / install.sh.sha256       (一键部署脚本,顶层附件)
 #   - webssh-linux-amd64.tar.gz(+.sha256)  (内含 webssh 二进制)
@@ -15,6 +16,11 @@ on:
         type: string
       prerelease:
         description: '标记为 pre-release(测试包,不污染正式版)'
+        required: false
+        type: boolean
+        default: false
+      overwrite:
+        description: '同名版本已存在时删除并重发(会把 tag 移到当前提交)'
         required: false
         type: boolean
         default: false
@@ -120,7 +126,25 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
           PRERELEASE: ${{ inputs.prerelease }}
+          OVERWRITE: ${{ inputs.overwrite }}
         run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            if [[ "$OVERWRITE" == "true" ]]; then
+              echo "已存在 $TAG,删除旧 Release 和 tag 后重发"
+              gh release delete "$TAG" --cleanup-tag -y
+            else
+              echo "$TAG 已存在。要覆盖请勾选 overwrite,或换一个新版本号"
+              exit 1
+            fi
+          elif git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            if [[ "$OVERWRITE" == "true" ]]; then
+              echo "只剩残留 tag $TAG,删除后重发"
+              git push origin ":refs/tags/$TAG"
+            else
+              echo "tag $TAG 已存在(无 Release),沿用这个 tag 指向的提交发布"
+            fi
+          fi
+
           prerelease=""
           [[ "$PRERELEASE" == "true" ]] && prerelease="--prerelease"
           gh release create "$TAG" \
@@ -130,6 +154,7 @@ jobs:
             dist/webssh-linux-amd64.tar.gz.sha256 \
             dist/webssh-linux-arm64.tar.gz \
             dist/webssh-linux-arm64.tar.gz.sha256 \
+            --target "$GITHUB_SHA" \
             --title "web-ssh $TAG" \
             $prerelease \
             --generate-notes
