@@ -23,7 +23,7 @@ REPO=bitscr/web-ssh
 TAG="${TAG:-latest}"
 
 log() { printf '[web-ssh] %s\n' "$*"; }
-die() { printf '[web-ssh] %s\n' "$*" >&2; exit "${2:-1}"; }
+die() { printf '[web-ssh] %s\n' "$1" >&2; exit "${2:-1}"; }
 
 [ "$(id -u)" -eq 0 ] || die "需要 root 权限运行(请用 sudo bash)" 1
 
@@ -36,10 +36,11 @@ log "架构=$ARCH 版本=$TAG"
 
 # --- 解析 latest ---
 if [ "$TAG" = "latest" ]; then
-  TAG=$(curl -fsS --max-time 15 -o /dev/null -w '%{url_effective}' \
+  TAG=$(curl -fsSL --max-time 15 -o /dev/null -w '%{url_effective}' \
     "https://github.com/${REPO}/releases/latest" | grep -oE '[^/]+$') \
     || die "无法获取最新版本(网络不通?)" 1
-  [ -n "$TAG" ] || die "无法解析最新版本号" 1
+  [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+    || die "没有正式版 Release(pre-release 不算 latest),请用 TAG=vX.Y.Z 指定版本" 1
   log "最新版本=$TAG"
 fi
 
@@ -95,10 +96,14 @@ log "写入单元文件: /etc/systemd/system/${SERVICE_NAME}.service"
 systemctl daemon-reload
 systemctl enable --now "$SERVICE_NAME" >/dev/null 2>&1
 systemctl restart "$SERVICE_NAME"
-sleep 1
 
-# --- 健康检查 ---
-if curl -fsS --max-time 5 -o /dev/null http://127.0.0.1:23456/; then
+# --- 健康检查(最多等 10 秒) ---
+ok=0
+for _ in $(seq 1 10); do
+  if curl -fs --max-time 2 -o /dev/null http://127.0.0.1:23456/; then ok=1; break; fi
+  sleep 1
+done
+if [ "$ok" = 1 ]; then
   log "✅ 部署完成"
   log "   访问: http://<服务器IP>:23456/"
   log "   服务: systemctl status ${SERVICE_NAME}"
