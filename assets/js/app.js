@@ -8,6 +8,7 @@
   // 凭据存储模型(全部只存在浏览器 localStorage,不上服务端):
   //   webssh.conns.v1   连接列表。密码认证时不含密码;私钥认证时含 privateKey/passphrase。
   //   webssh.pass.<id>  密码认证的密码,单独键存,受"记住密码"开关控制。
+  //   webssh.cmds.v1    命令板,按 SSH 目标的 user@host:port 分组,与网关部署机器无关。
   // 注意:私钥/私钥口令不做单独键,直接随 conns 持久化,所以"导出"能带出完整信息;
   // 也意味着任何能打开本浏览器开发者工具的人都能看到私钥明文。这是有意的取舍。
   var LS_KEY = 'webssh.conns.v1';
@@ -84,95 +85,133 @@
       String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
   }
 
+  // 同一套描边图标用于导航、连接卡片和工作台,不依赖外部字体或请求。
+  function uiIcon(name) {
+    var paths = {
+      terminal: '<path d="m5 7 5 5-5 5m8 0h6"/>',
+      server: '<rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01M12 6.5h5M12 17.5h5"/>',
+      grid: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
+      search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/>',
+      plus: '<path d="M12 5v14M5 12h14"/>',
+      arrow: '<path d="M5 12h14m-5-5 5 5-5 5"/>',
+      shield: '<path d="m12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6l8-3Z"/><path d="m8.5 12 2.5 2.5 4.5-5"/>',
+      key: '<circle cx="8" cy="8" r="5"/><path d="m11.5 11.5 9 9M17 16l-2 2M20 19l-2 2"/>',
+      lock: '<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/>',
+      link: '<path d="m10 13 4-4m-6 7-2 2a4.2 4.2 0 0 1-6-6l4-4a4.2 4.2 0 0 1 6 0m4 0 2-2a4.2 4.2 0 0 1 6 6l-4 4a4.2 4.2 0 0 1-6 0" transform="translate(1 0)"/>',
+      edit: '<path d="m16 3 5 5-12 12-6 1 1-6L16 3Zm-2 2 5 5"/>',
+      trash: '<path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7"/>',
+      download: '<path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/>',
+      upload: '<path d="M12 16V4m-5 5 5-5 5 5M4 16v5h16v-5"/>',
+      folder: '<path d="M3 7V5a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/>',
+      chart: '<path d="M3 3v18h18M7 15l4-5 4 3 5-7"/>',
+      close: '<path d="m6 6 12 12M6 18 18 6"/>',
+      copy: '<rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V3H3v13h5"/>'
+    };
+    return '<svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">' + paths[name] + '</svg>';
+  }
+
   // ---------- 渲染 ----------
   var app = el('app');
+  document.addEventListener('keydown', function (e) {
+    if (state.view === 'home' && e.key === '/' && !e.target.closest('input, textarea, select')) {
+      e.preventDefault();
+      el('conn-search').focus();
+    }
+  });
 
   function renderHome() {
     state.view = 'home';
-    closeAllTabs(); // 关闭全部终端标签(含 WS/term 释放)
-    closeFtp(); // 回到首页时关闭文件管理器
-
+    closeAllTabs();
+    closeFtp();
+    app.className = 'home-app';
     app.innerHTML =
-      '<div class="topbar"><span class="logo">Web<b>SSH</b></span>' +
-      '<span class="spacer"></span>' +
-      '<button class="btn" id="btn-import" title="从导出的 JSON 备份恢复连接（纯本地解析，不经过服务端）">⬆ 导入</button>' +
-      '<button class="btn" id="btn-export" title="导出本浏览器保存的全部连接信息（含密码/私钥，纯本地生成，不经过服务端）">⬇ 导出</button>' +
-      '<button class="btn primary" id="btn-new">+ 新建连接</button></div>' +
-      '<div class="split">' +
-      '<div class="sidebar">' +
-      '<div class="field"><label>已保存连接(' + state.conns.length + ')</label>' +
-      '<div class="conn-list" id="conn-list">' + connListHtml() + '</div>' +
-      '</div></div>' +
-      '<div class="main home-main">' +
-      homeFormHtml() +
-      '</div>';
+      '<div class="home-shell">' +
+      '<aside class="home-rail" aria-label="工作区导航">' +
+        '<div class="brand"><span class="brand-mark">' + uiIcon('terminal') + '</span><div><strong>WebSSH</strong><span>你的私人服务器工作区</span></div></div>' +
+        '<div class="rail-label">工作区</div>' +
+        '<div class="rail-nav active" aria-current="page">' + uiIcon('grid') + '<span>连接管理</span><span class="nav-count">' + state.conns.length + '</span></div>' +
+        '<button class="rail-nav" id="nav-quick">' + uiIcon('terminal') + '<span>快速连接</span></button>' +
+        '<div class="rail-label backup-label">本地备份</div>' +
+        '<button class="rail-nav" id="btn-import" aria-label="导入数据" title="从 JSON 备份恢复连接和命令,不上传到服务端">' + uiIcon('upload') + '<span>导入数据</span></button>' +
+        '<button class="rail-nav" id="btn-export" aria-label="导出备份" title="导出连接和命令,包含已保存的密码和私钥">' + uiIcon('download') + '<span>导出备份</span></button>' +
+        '<div class="rail-bottom"><div class="local-indicator"><span></span> LOCAL WORKSPACE</div><p>数据留在你的浏览器。<br>连接世界,不必交出控制权。</p></div>' +
+      '</aside>' +
+      '<div class="home-content">' +
+        '<header class="topbar home-topbar"><span class="breadcrumb">工作区 <span>/</span> <strong>连接管理</strong></span><span class="spacer"></span><span class="local-chip">' + uiIcon('shield') + ' 本地存储</span></header>' +
+        '<main class="home-body">' +
+          '<div class="page-heading"><div><div class="eyebrow">YOUR INFRASTRUCTURE, SIMPLIFIED</div><h1>连接管理<span class="heading-dot">.</span></h1><p>所有服务器,一个安静而高效的工作区。</p></div>' +
+            '<button class="btn primary" id="btn-new">' + uiIcon('plus') + ' 新建连接</button></div>' +
+          '<div class="home-columns">' +
+            '<section class="connection-section" aria-label="已保存连接">' +
+              '<div class="connection-toolbar"><div class="section-title">全部连接 <span class="count-pill">' + state.conns.length + '</span></div><span class="section-caption">SSH / SFTP</span></div>' +
+              '<div class="connection-search">' + uiIcon('search') + '<input id="conn-search" type="search" placeholder="搜索名称、主机或用户名…" aria-label="搜索已保存连接" autocomplete="off"><kbd>/</kbd></div>' +
+              '<div class="conn-list" id="conn-list">' + connListHtml() + '</div>' +
+              '<div class="connection-footnote">' + uiIcon('arrow') + ' 点击连接卡片,在新标签页打开终端</div>' +
+            '</section>' +
+            '<section class="quick-panel" id="quick-connect" aria-label="快速连接">' + homeFormHtml() + '</section>' +
+          '</div>' +
+          '<footer class="home-footer"><span>WebSSH <span class="footer-sep">/</span> SSH · SFTP · 命令工作台</span><span>为自己的服务器,留一个顺手的入口。</span></footer>' +
+        '</main>' +
+      '</div></div>';
 
-    // 事件
     el('btn-new').addEventListener('click', openEditor);
     el('btn-import').addEventListener('click', importLocalData);
     el('btn-export').addEventListener('click', exportLocalData);
+    el('nav-quick').addEventListener('click', function () { el('h-host').focus(); });
+    el('conn-search').addEventListener('input', function () {
+      el('conn-list').innerHTML = connListHtml(this.value);
+      bindConnList();
+    });
     bindConnList();
     bindHomeForm();
     enhancePasswordFields(app);
   }
 
-  // 已保存连接列表 HTML
-  function connListHtml() {
-    if (!state.conns.length) return '<div class="muted">还没有保存的连接。</div>';
-    return state.conns.map(function (c) {
-      return '<div class="conn-card" data-id="' + esc(c.id) + '">' +
-        '<div class="actions">' +
-        '<button class="btn sm act-link" data-act="link" title="生成快捷链接">🔗</button>' +
-        '<button class="btn sm act-edit" data-act="edit" title="编辑">✎</button>' +
-        '<button class="btn sm danger act-del" data-act="del" title="删除">✕</button>' +
-        '</div>' +
-        '<div class="row1"><span class="name">' + esc(c.name || c.host) + '</span>' +
-        (c.authType === 'key' ? '<span class="badge badge-key">密钥</span>' : '<span class="badge">密码</span>') +
-        (c.command ? '<span class="badge badge-cmd">命令</span>' : '') +
-        '</div>' +
-        '<div class="host">' + esc(c.user) + '@' + esc(c.host) + ':' + esc(c.port || 22) + '</div>' +
-        '</div>';
+  function connListHtml(query) {
+    query = (query || '').trim().toLowerCase();
+    var conns = state.conns.filter(function (c) {
+      return !query || [c.name, c.host, c.user].join(' ').toLowerCase().indexOf(query) !== -1;
+    });
+    if (!conns.length) {
+      return '<div class="connections-empty"><span class="empty-icon">' + uiIcon(query ? 'search' : 'server') + '</span><h3>' +
+        (query ? '没有匹配的连接' : '你的下一台服务器,从这里开始') + '</h3><p>' +
+        (query ? '试试其他名称、主机地址或用户名。' : '填写右侧连接信息,成功连接后会自动保存。') + '</p></div>';
+    }
+    return conns.map(function (c) {
+      return '<article class="conn-card" data-id="' + esc(c.id) + '" tabindex="0" aria-label="连接 ' + esc(c.name || c.host) + '">' +
+        '<div class="conn-card-head"><span class="server-icon">' + uiIcon('server') + '</span><div class="conn-identity"><div class="name">' + esc(c.name || c.host) + '</div><span class="conn-protocol">SSH CONNECTION</span></div><span class="conn-open">' + uiIcon('arrow') + '</span></div>' +
+        '<div class="host" title="' + esc(c.user + '@' + c.host + ':' + (c.port || 22)) + '">' + esc(c.user) + '@' + esc(c.host) + ':' + esc(c.port || 22) + '</div>' +
+        '<div class="conn-card-footer"><div class="conn-tags"><span class="badge' + (c.authType === 'key' ? ' badge-key' : '') + '">' + uiIcon(c.authType === 'key' ? 'key' : 'lock') + (c.authType === 'key' ? '密钥认证' : '密码认证') + '</span>' +
+          (c.command ? '<span class="badge badge-cmd">' + uiIcon('terminal') + ' 初始命令</span>' : '') + '</div>' +
+          '<div class="actions"><button class="btn sm act-link" data-act="link" title="生成快捷链接" aria-label="生成快捷链接">' + uiIcon('link') + '</button>' +
+          '<button class="btn sm act-edit" data-act="edit" title="编辑连接" aria-label="编辑连接">' + uiIcon('edit') + '</button>' +
+          '<button class="btn sm danger act-del" data-act="del" title="删除连接" aria-label="删除连接">' + uiIcon('trash') + '</button></div></div></article>';
     }).join('');
   }
 
-  // 主区平铺表单(透明背景,输入框不遮)
   function homeFormHtml() {
     return '<div class="home-form">' +
-      '<div class="home-form-head"><h2>快速连接</h2>' +
-      '<div class="muted" style="font-size:12px">填写连接信息,点击"连接"自动保存并新开标签页</div></div>' +
+      '<div class="home-form-head"><span class="quick-icon">' + uiIcon('terminal') + '</span><div><h2>快速连接</h2><p>下一站,你的服务器。</p></div><span class="ssh-pill">SSH</span></div>' +
       '<div class="err-banner" id="home-err" style="display:none"></div>' +
-      '<div class="field"><label>名称(可留空,默认用主机名)</label>' +
-      '<input type="text" id="h-name" placeholder="例如:我的 VPS" autocomplete="off"></div>' +
-      '<div class="home-form-grid">' +
-      '<div class="field"><label>主机地址</label>' +
-      '<input type="text" id="h-host" placeholder="example.com 或 1.2.3.4" autocomplete="off"></div>' +
-      '<div class="field"><label>用户名</label>' +
-      '<input type="text" id="h-user" value="root" autocomplete="off"></div>' +
-      '<div class="field"><label>端口</label>' +
-      '<input type="number" id="h-port" min="1" max="65535" value="22"></div>' +
-      '</div>' +
-      '<div class="field"><label>密码</label>' +
-      '<input type="password" id="h-pass" autocomplete="new-password" placeholder="SSH 密码或私钥口令">' +
-      '<div class="hint">凭据仅存于本浏览器 localStorage</div></div>' +
-      '<div class="field"><label>认证方式</label>' +
-      '<select id="h-auth"><option value="password">密码</option><option value="key">私钥</option></select></div>' +
-      '<div id="h-keywrap" class="field" style="display:none"><label>私钥(PEM/OPENSSH)</label>' +
-      '<input type="file" id="h-keyfile" accept=".pem,.key,.ppk,.id_rsa,.id_ed25519">' +
-      '<textarea id="h-key" rows="5" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" style="margin-top:6px"></textarea>' +
-      '<div class="field" style="margin-top:6px"><label>私钥口令(可选)</label>' +
-      '<input type="password" id="h-passphrase" autocomplete="new-password"></div></div>' +
-      '<div class="field"><label>初始命令(可选)</label>' +
-      '<input type="text" id="h-cmd" placeholder="例如:cd /var/www && ls" autocomplete="off"></div>' +
-      '<label class="checkline"><input type="checkbox" id="h-savepass" checked> 记住密码</label>' +
-      '<div class="home-form-actions">' +
-      '<button class="btn primary btn-lg" id="h-connect">连接并在新标签页打开</button>' +
-      '</div></div>';
+      '<div class="form-section-label"><span>01</span> 连接信息</div>' +
+      '<div class="field"><label for="h-name">连接名称 <span class="optional">可选</span></label><input type="text" id="h-name" placeholder="例如:生产环境 · 东京" autocomplete="off"></div>' +
+      '<div class="field"><label for="h-host">主机地址</label><input type="text" id="h-host" placeholder="192.0.2.1 或 server.example.com" autocomplete="off" spellcheck="false"></div>' +
+      '<div class="home-form-grid"><div class="field"><label for="h-user">用户名</label><input type="text" id="h-user" value="root" autocomplete="off" spellcheck="false"></div><div class="field"><label for="h-port">端口</label><input type="number" id="h-port" min="1" max="65535" value="22"></div></div>' +
+      '<div class="form-section-label"><span>02</span> 身份验证</div>' +
+      '<div class="field"><label for="h-auth">认证方式</label><select id="h-auth"><option value="password">密码认证</option><option value="key">SSH 私钥</option></select></div>' +
+      '<div class="field" id="h-password-field"><label for="h-pass">密码</label><input type="password" id="h-pass" autocomplete="new-password" placeholder="输入 SSH 密码"></div>' +
+      '<div id="h-keywrap" class="field" style="display:none"><label for="h-key">SSH 私钥</label><input type="file" id="h-keyfile" aria-label="选择私钥文件" accept=".pem,.key,.ppk,.id_rsa,.id_ed25519"><textarea id="h-key" rows="5" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea><div class="field key-passphrase"><label for="h-passphrase">私钥口令 <span class="optional">可选</span></label><input type="password" id="h-passphrase" autocomplete="new-password"></div></div>' +
+      '<details class="connection-options"><summary>连接选项 <span>可选</span></summary><div class="field"><label for="h-cmd">连接后执行的命令</label><input type="text" id="h-cmd" placeholder="cd /var/www && ls" autocomplete="off"></div></details>' +
+      '<label class="checkline"><input type="checkbox" id="h-savepass" checked> 记住凭据 <span>仅保存在本浏览器</span></label>' +
+      '<div class="home-form-actions"><button class="btn primary btn-lg" id="h-connect">' + uiIcon('terminal') + '<span>连接服务器</span>' + uiIcon('arrow') + '</button></div>' +
+      '<div class="form-security">' + uiIcon('shield') + '<span>SSH 加密传输 · 连接成功后自动保存</span></div></div>';
   }
 
   function bindHomeForm() {
     el('h-auth').addEventListener('change', function () {
       var key = el('h-auth').value === 'key';
       el('h-keywrap').style.display = key ? '' : 'none';
+      el('h-password-field').style.display = key ? 'none' : '';
     });
     var kf = el('h-keyfile');
     if (kf) kf.addEventListener('change', function (e) {
@@ -409,6 +448,11 @@
         if (e.target.closest('.actions')) return; // 点按钮不触发连接
         openConnNewTab(card.dataset.id);
       });
+      card.addEventListener('keydown', function (e) {
+        if (e.target !== card || (e.key !== 'Enter' && e.key !== ' ')) return;
+        e.preventDefault();
+        openConnNewTab(card.dataset.id);
+      });
       card.querySelectorAll('.actions .btn').forEach(function (b) {
         b.addEventListener('click', function (e) {
           e.stopPropagation();
@@ -602,8 +646,9 @@
   }
 
   function exportLocalData() {
-    if (!state.conns.length) {
-      alert('还没有保存的连接,没有可导出的内容。');
+    var cmds = loadCmdStore();
+    if (!state.conns.length && !Object.keys(cmds).some(function (key) { return cmds[key].length; })) {
+      alert('还没有保存的连接或命令,没有可导出的内容。');
       return;
     }
     // 连接记录整份拷贝(含 authType/command/hasPass/keyName/privateKey/passphrase 等),
@@ -620,7 +665,8 @@
       exportedAt: new Date().toISOString(),
       origin: location.origin,
       count: conns.length,
-      conns: conns
+      conns: conns,
+      cmds: cmds // 整份命令板,也保留未保存为连接的 SSH 目标
     };
     downloadTextFile('webssh-conns-' + tsStamp() + '.json', JSON.stringify(payload, null, 2));
   }
@@ -642,7 +688,7 @@
     fr.readAsText(file);
   }
 
-  // 校验并规范化备份内容,返回 {ok:true, conns:[...]} 或 {ok:false, reason:'...'}
+  // 在文件入口一次校验并规范化连接和命令,旧备份没有 cmds 时按空命令板处理。
   function parseImportPayload(text) {
     var obj;
     try { obj = JSON.parse(text); }
@@ -669,8 +715,28 @@
       item.password = typeof src.password === 'string' ? src.password : '';
       conns.push(item);
     });
-    if (!conns.length) return { ok: false, reason: '备份里没有可用的连接记录。' };
-    return { ok: true, conns: conns };
+    var cmds = Object.create(null);
+    if (obj.cmds !== undefined) {
+      if (!obj.cmds || typeof obj.cmds !== 'object' || Array.isArray(obj.cmds)) {
+        return { ok: false, reason: '备份里的命令板格式不正确。' };
+      }
+      var validCmds = Object.keys(obj.cmds).every(function (key) {
+        var list = obj.cmds[key];
+        if (!Array.isArray(list) || list.length > 200) return false;
+        cmds[key] = [];
+        return list.every(function (cmd) {
+          if (!cmd || typeof cmd.text !== 'string' || !cmd.text.trim() ||
+              (cmd.name != null && typeof cmd.name !== 'string')) return false;
+          cmds[key].push({ name: cmd.name || '', text: cmd.text });
+          return true;
+        });
+      });
+      if (!validCmds) return { ok: false, reason: '备份里的命令格式不正确或单个目标超过 200 条命令。' };
+    }
+    if (!conns.length && !Object.keys(cmds).some(function (key) { return cmds[key].length; })) {
+      return { ok: false, reason: '备份里没有可用的连接记录或命令。' };
+    }
+    return { ok: true, conns: conns, cmds: cmds };
   }
 
   // 写进 state.conns 与 localStorage。密码按存储模型拆到独立键,不进 conns 记录。
@@ -720,15 +786,32 @@
         state.conns.forEach(function (c) { sig[connSignature(c)] = true; });
         var dup = parsed.conns.filter(function (c) { return sig[connSignature(c)]; }).length;
         var fresh = parsed.conns.length - dup;
-        if (!fresh) {
-          alert('备份里的 ' + parsed.conns.length + ' 条连接都已存在,没有需要导入的内容。');
+        // 命令按 SSH 目标合并,不依赖连接 id;已有连接也能单独补回命令。
+        var cmdStore = Object.assign(Object.create(null), loadCmdStore());
+        var cmdAdded = 0;
+        Object.keys(parsed.cmds).forEach(function (key) {
+          var list = cmdStore[key] || [];
+          parsed.cmds[key].forEach(function (cmd) {
+            if (list.length < 200 && !list.some(function (c) { return c.name === cmd.name && c.text === cmd.text; })) {
+              list.push(cmd);
+              cmdAdded++;
+            }
+          });
+          cmdStore[key] = list;
+        });
+        if (!fresh && !cmdAdded) { alert('备份里的连接和命令都已存在或命令板已满,没有需要导入的新数据。'); return; }
+        var msg = '将导入 ' + fresh + ' 条连接' + (dup ? '(跳过 ' + dup + ' 条已存在的)' : '') +
+          (cmdAdded ? ',恢复 ' + cmdAdded + ' 条命令' : '') + '。继续?';
+        if (!confirm(msg)) return;
+        if (cmdAdded && !saveCmdStore(cmdStore)) {
+          alert('导入失败:浏览器本地存储不可写,命令未保存。');
           return;
         }
-        if (!confirm('将导入 ' + fresh + ' 条连接' + (dup ? '(跳过 ' + dup + ' 条已存在的)' : '') + '。继续?')) return;
         var r = applyImportedConns(parsed.conns);
-        persistConns();
+        if (r.added) persistConns();
         renderHome();
-        alert('导入完成:新增 ' + r.added + ' 条' + (r.skipped ? ',跳过 ' + r.skipped + ' 条已存在的' : '') + '。');
+        alert('导入完成:新增 ' + r.added + ' 条连接' + (r.skipped ? ',跳过 ' + r.skipped + ' 条已存在的' : '') +
+          (cmdAdded ? ',恢复 ' + cmdAdded + ' 条命令' : '') + '。');
       }, function (reason) { alert('导入失败:' + reason); });
     });
     input.click();
@@ -777,19 +860,20 @@
 
   // ---------- 工作台外壳 ----------
   function renderWorkbenchShell() {
+    app.className = 'workbench-app';
     var desktop = window.innerWidth >= 900;
     var filesBtn = desktop ? '' :
-      '<button class="btn" id="btn-files" title="SFTP 文件管理">📁 文件</button>';
+      '<button class="btn" id="btn-files" title="SFTP 文件管理">' + uiIcon('folder') + ' 文件</button>';
 
     app.innerHTML =
       '<div class="topbar">' +
-      '<button class="btn" id="btn-back">‹ 返回</button>' +
+      '<button class="btn" id="btn-back">‹ 返回</button><span class="workbench-brand">' + uiIcon('terminal') + ' WebSSH</span>' +
       '<span class="spacer"></span>' +
-      '<button class="btn" id="btn-search" title="搜索回滚缓冲 (Ctrl+F)">🔍 搜索</button>' +
-      '<button class="btn" id="btn-newtab" title="新建终端标签">＋ 终端</button>' +
+      '<button class="btn" id="btn-search" title="搜索回滚缓冲 (Ctrl+F)">' + uiIcon('search') + ' 搜索</button>' +
+      '<button class="btn" id="btn-newtab" title="新建终端标签">' + uiIcon('plus') + ' 终端</button>' +
       filesBtn +
-      '<button class="btn" id="btn-cmd" title="命令板">⌨ 命令</button>' +
-      '<button class="btn" id="btn-monitor" title="显示/隐藏资源条">📊 资源</button>' +
+      '<button class="btn" id="btn-cmd" title="命令板">' + uiIcon('terminal') + ' 命令</button>' +
+      '<button class="btn" id="btn-monitor" title="显示/隐藏资源条">' + uiIcon('chart') + ' 资源</button>' +
       '<span id="status" class="muted" style="font-size:12px"></span>' +
       '</div>' +
       '<div class="wb-search" id="wb-search" style="display:none">' +
@@ -806,9 +890,9 @@
       '<div class="term-statusbar"><span class="dot" id="dot"></span><span id="sbar">正在建立 SSH 会话...</span></div>' +
       '</div>' +
       '<div class="cmd-pane" id="cmd-pane" style="display:none">' +
-      '<div class="cmd-pane-head"><h3>⌨ 命令板</h3><span class="spacer"></span>' +
-      '<button class="btn xs" id="cmd-new" title="新建命令">＋</button>' +
-      '<button class="btn xs" id="cmd-close" title="关闭">✕</button></div>' +
+      '<div class="cmd-pane-head"><h3>' + uiIcon('terminal') + ' 命令板</h3><span class="spacer"></span>' +
+      '<button class="btn xs" id="cmd-new" title="新建命令" aria-label="新建命令">' + uiIcon('plus') + '</button>' +
+      '<button class="btn xs" id="cmd-close" title="关闭" aria-label="关闭命令板">' + uiIcon('close') + '</button></div>' +
       '<div class="cmd-list" id="cmd-list"></div>' +
       '</div>' +
       (desktop ? '<div class="sftp-pane" id="sftp-pane"><div class="ftp-embed" id="ftp-embed"></div></div>' : '') +
@@ -1003,8 +1087,8 @@
       fontSize: 16,
       fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", monospace',
       theme: {
-        background: '#182431', foreground: '#edf3f8',
-        cursor: '#72a7ff', selection: 'rgba(114,167,255,.35)',
+        background: '#11161b', foreground: '#edf0f3',
+        cursor: '#b6ed89', selection: 'rgba(182,237,137,.25)',
         black: '#2a3948', red: '#ff7b7b', green: '#55c96a', yellow: '#e2ad3b',
         blue: '#72a7ff', magenta: '#dd96ff', cyan: '#55d5dd', white: '#edf3f8'
       },
@@ -1213,6 +1297,7 @@
   // ---------- 命令板 ----------
   // 每个连接(host:port:user)一组命令,存 localStorage,与服务端凭据同模型:
   // 永不上传,导出/导入走已有的本地备份通道。
+  // 旧版的数组是全局共享命令,读入时映射到 *;只在用户保存时写入新格式。
   var CMD_KEY = 'webssh.cmds.v1';
 
   function cmdStoreKey(spec) {
@@ -1224,6 +1309,7 @@
     try {
       var raw = localStorage.getItem(CMD_KEY);
       var j = raw ? JSON.parse(raw) : {};
+      if (Array.isArray(j)) return { '*': j };
       return (j && typeof j === 'object') ? j : {};
     } catch (e) { return {}; }
   }
@@ -1238,13 +1324,15 @@
   function cmdsFor(spec) {
     var store = loadCmdStore();
     var key = cmdStoreKey(spec);
-    var list = store[key];
+    var list = store[key] || store['*'];
     return Array.isArray(list) ? list : [];
   }
 
   function setCmdsFor(spec, list) {
     var store = loadCmdStore();
-    store[cmdStoreKey(spec)] = list.slice(0, 200); // 上限 200 条,防 localStorage 撑爆
+    var key = cmdStoreKey(spec);
+    if (!store[key] && store['*']) key = '*'; // 编辑旧版共享命令时继续对所有连接生效
+    store[key] = list.slice(0, 200); // 上限 200 条,防 localStorage 撑爆
     return saveCmdStore(store);
   }
 
@@ -1295,10 +1383,10 @@
           '<div class="cmd-name" title="' + esc(c.text) + '">' + esc(c.name || c.text.split('\n')[0]) + '</div>' +
           '<div class="cmd-text">' + esc(c.text) + '</div>' +
           '<div class="cmd-acts">' +
-            '<button class="btn xs primary" data-cmd-act="send" title="发送到终端">▶</button>' +
-            '<button class="btn xs" data-cmd-act="copy" title="复制">⧉</button>' +
-            '<button class="btn xs" data-cmd-act="edit" title="编辑">✎</button>' +
-            '<button class="btn xs" data-cmd-act="del" title="删除">🗑</button>' +
+            '<button class="btn xs primary" data-cmd-act="send" title="发送到终端" aria-label="发送到终端">' + uiIcon('arrow') + '</button>' +
+            '<button class="btn xs" data-cmd-act="copy" title="复制" aria-label="复制命令">' + uiIcon('copy') + '</button>' +
+            '<button class="btn xs" data-cmd-act="edit" title="编辑" aria-label="编辑命令">' + uiIcon('edit') + '</button>' +
+            '<button class="btn xs" data-cmd-act="del" title="删除" aria-label="删除命令">' + uiIcon('trash') + '</button>' +
           '</div></div>';
       }).join('');
     }

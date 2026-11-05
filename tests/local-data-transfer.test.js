@@ -11,13 +11,20 @@ const START = '// ---------- 导出本地连接信息 ----------';
 const END = '// ---------- 连接 ----------';
 const LS_KEY = 'webssh.conns.v1';
 const LS_PASS_PREFIX = 'webssh.pass.';
+const CMD_KEY = 'webssh.cmds.v1';
 
 function extractLocalDataBlock() {
   const start = APP_SRC.indexOf(START);
   assert.notEqual(start, -1, 'app.js 里找不到导出/导入代码块');
   const end = APP_SRC.indexOf(END, start);
   assert.notEqual(end, -1, '找不到代码块的结束位置');
-  return APP_SRC.slice(start, end);
+  const cmdStart = APP_SRC.indexOf('var CMD_KEY =');
+  const cmdEnd = APP_SRC.indexOf('function sendCommand(text) {', cmdStart);
+  assert.ok(cmdStart > 0 && cmdEnd > cmdStart, '找不到命令板存储代码');
+  const iconStart = APP_SRC.indexOf('function uiIcon(name) {');
+  const iconEnd = APP_SRC.indexOf('// ---------- 渲染 ----------', iconStart);
+  assert.ok(iconStart > 0 && iconEnd > iconStart, '找不到共享图标代码');
+  return APP_SRC.slice(iconStart, iconEnd) + '\n' + APP_SRC.slice(start, end) + '\n' + APP_SRC.slice(cmdStart, cmdEnd);
 }
 
 // 最小沙箱:只提供这段代码真正用到的东西
@@ -25,13 +32,19 @@ function makeSandbox(conns, savedPasses) {
   const rec = {
     alerts: [], downloads: [], revoked: [], timers: [], blobs: [],
     confirms: [], confirmAnswer: true, reads: [], pickers: 0,
-    persistCalls: 0, renders: 0, nextFile: null,
+    persistCalls: 0, renders: 0, nextFile: null, cmdWrites: 0, cmdWriteFails: false,
   };
 
   const store = Object.assign({}, savedPasses);
   const localStorage = {
     getItem: (k) => (k in store ? store[k] : null),
-    setItem: (k, v) => { store[k] = String(v); },
+    setItem: (k, v) => {
+      if (k === CMD_KEY) {
+        if (rec.cmdWriteFails) throw new Error('存储不可写');
+        rec.cmdWrites++;
+      }
+      store[k] = String(v);
+    },
     removeItem: (k) => { delete store[k]; },
   };
 
@@ -123,15 +136,16 @@ function run(conns, savedPasses) {
 function runImport(conns, savedPasses, payloadText, opts) {
   const s = run(conns, savedPasses);
   if (opts && 'confirmAnswer' in opts) s.rec.confirmAnswer = opts.confirmAnswer;
+  if (opts && opts.cmdWriteFails) s.rec.cmdWriteFails = true;
   s.rec.nextFile = { name: 'backup.json', text: payloadText };
   s.importLocalData();
   return s;
 }
 
-function backup(conns) {
+function backup(conns, cmds) {
   return JSON.stringify({
     app: 'web-ssh', schema: 1, exportedAt: new Date().toISOString(),
-    origin: 'http://127.0.0.1:23456', count: conns.length, conns,
+    origin: 'http://127.0.0.1:23456', count: conns.length, conns, cmds,
   });
 }
 
@@ -383,4 +397,227 @@ test('[导出 -> 导入] 往返后连接记录等价', () => {
     }
   }
   assert.equal(imp.store['webssh.pass.c1'], 'pwd-roundtrip', '密码应当回到独立键');
+});
+
+// ============ 命令板迁移 ============
+
+const COMMANDS = {
+  'root@1.2.3.4:22': [{ name: '磁盘', text: 'df -h' }, { name: '', text: 'cd /srv\nls -la' }],
+  'ubuntu@5.6.7.8:2222': [{ name: '进程', text: 'ps aux' }],
+  'root@unsaved-host:22': [{ name: '未保存的连接', text: 'uptime' }],
+};
+
+test('[命令备份] 导出整份命令板,包含未保存为连接的目标', () => {
+  const s = run([PWD_CONN, KEY_CONN], { [CMD_KEY]: JSON.stringify(COMMANDS) });
+  s.exportLocalData();
+  const payload = JSON.parse(s.rec.blobs[0].parts.join(''));
+  assert.deepEqual(payload.cmds, COMMANDS);
+  assert.equal(s.rec.cmdWrites, 0, '导出不应修改命令板');
+});
+
+test('[命令备份] 没有保存连接时仍可导出并恢复命令', () => {
+  const exp = run([], { [CMD_KEY]: JSON.stringify(COMMANDS) });
+  exp.exportLocalData();
+  assert.equal(exp.rec.downloads.length, 1);
+  const file = exp.rec.blobs[0].parts.join('');
+  assert.deepEqual(JSON.parse(file).conns, []);
+  const imp = runImport([], {}, file);
+  assert.deepEqual(JSON.parse(imp.store[CMD_KEY]), COMMANDS);
+  assert.equal(imp.rec.persistCalls, 0);
+  assert.match(imp.rec.alerts[0], /恢复 4 条命令/);
+});
+
+test('[命令恢复] 连接全部已存在也能导入命令,不覆盖连接及密码', () => {
+  const s = runImport([PWD_CONN, KEY_CONN], { 'webssh.pass.c1': 'old-pass' },
+    backup([Object.assign({}, PWD_CONN, { password: 'new-pass' }), KEY_CONN], COMMANDS));
+  assert.deepEqual(JSON.parse(s.store[CMD_KEY]), COMMANDS);
+  assert.deepEqual(s.state.conns, [PWD_CONN, KEY_CONN]);
+  assert.equal(s.store['webssh.pass.c1'], 'old-pass');
+  assert.equal(s.rec.persistCalls, 0);
+  assert.equal(s.rec.cmdWrites, 1);
+  assert.match(s.rec.confirms[0], /恢复 4 条命令/);
+  assert.match(s.rec.alerts[0], /恢复 4 条命令/);
+});
+
+test('[命令恢复] 合并并去重,不覆盖当前命令或其他目标', () => {
+  const key = 'root@1.2.3.4:22';
+  const current = { [key]: [{ name: '当前', text: 'whoami' }, COMMANDS[key][0]], 'root@other:22': [{ name: '', text: 'ls' }] };
+  const incoming = { [key]: [COMMANDS[key][0], COMMANDS[key][1], COMMANDS[key][1]] };
+  const s = runImport([PWD_CONN], { [CMD_KEY]: JSON.stringify(current) }, backup([PWD_CONN], incoming));
+  assert.deepEqual(JSON.parse(s.store[CMD_KEY]), { ...current, [key]: [...current[key], COMMANDS[key][1]] });
+  assert.match(s.rec.alerts[0], /恢复 1 条命令/);
+
+  const repeated = runImport([PWD_CONN], s.store, backup([PWD_CONN], incoming));
+  assert.equal(repeated.rec.cmdWrites, 0, '重复导入不应再次写入命令');
+  assert.equal(repeated.rec.confirms.length, 0);
+  assert.match(repeated.rec.alerts[0], /都已存在/);
+});
+
+test('[命令恢复] 旧备份没有 cmds 字段时兼容且不清空现有命令', () => {
+  const saved = JSON.stringify(COMMANDS);
+  const s = runImport([], { [CMD_KEY]: saved }, backup([PWD_CONN]));
+  assert.equal(s.store[CMD_KEY], saved);
+  assert.equal(s.rec.cmdWrites, 0);
+  assert.equal(s.state.conns.length, 1);
+});
+
+test('[命令恢复] 连接 id 冲突重分配、网关域名改变都不影响 SSH 目标分组', () => {
+  const incoming = Object.assign({}, KEY_CONN, { id: PWD_CONN.id });
+  const payload = JSON.parse(backup([incoming], COMMANDS));
+  payload.origin = 'https://old-gateway.example';
+  const s = runImport([PWD_CONN], {}, JSON.stringify(payload));
+  assert.notEqual(s.state.conns[1].id, PWD_CONN.id);
+  assert.deepEqual(JSON.parse(s.store[CMD_KEY]), COMMANDS);
+  assert.deepEqual(JSON.parse(JSON.stringify(s.cmdsFor(s.state.conns[1]))), COMMANDS['ubuntu@5.6.7.8:2222']);
+});
+
+test('[命令恢复] 取消确认不修改连接、密码和命令', () => {
+  const current = JSON.stringify({ 'root@other:22': [{ name: '', text: 'ls' }] });
+  const s = runImport([], { [CMD_KEY]: current }, backup([PWD_CONN], COMMANDS), { confirmAnswer: false });
+  assert.equal(s.store[CMD_KEY], current);
+  assert.equal(s.rec.cmdWrites, 0);
+  assert.equal(s.rec.persistCalls, 0);
+  assert.equal(s.state.conns.length, 0);
+});
+
+test('[命令恢复] 单个目标已有接近 200 条时只合并到现有上限,不丢原命令', () => {
+  const key = 'root@1.2.3.4:22';
+  const list = Array.from({ length: 199 }, (_, i) => ({ name: '', text: 'echo ' + i }));
+  const s = runImport([PWD_CONN], { [CMD_KEY]: JSON.stringify({ [key]: list }) },
+    backup([PWD_CONN], { [key]: COMMANDS[key] }));
+  assert.deepEqual(JSON.parse(s.store[CMD_KEY])[key], [...list, COMMANDS[key][0]]);
+  assert.match(s.rec.alerts[0], /恢复 1 条命令/);
+});
+
+test('[命令恢复] 外部命令数据在导入入口校验,格式错误不写入任何数据', () => {
+  for (const cmds of [null, [], 'bad', { target: {} }, { target: [null] },
+    { target: [{ text: 123 }] }, { target: [{ text: '  ' }] }, { target: [{ name: 3, text: 'ls' }] },
+    { target: Array.from({ length: 201 }, () => ({ name: '', text: 'ls' })) }]) {
+    const s = runImport([], {}, backup([PWD_CONN], cmds));
+    assert.match(s.rec.alerts[0], /导入失败.*命令/);
+    assert.equal(s.rec.confirms.length, 0);
+    assert.equal(s.rec.cmdWrites, 0);
+    assert.equal(s.rec.persistCalls, 0);
+    assert.equal(s.state.conns.length, 0);
+  }
+});
+
+test('[命令恢复] 入口补齐空名称,保留多行命令的原始空格和换行', () => {
+  const cmds = { 'root@1.2.3.4:22': [{ text: '  echo hi\n  pwd\n' }] };
+  const s = runImport([PWD_CONN], {}, backup([], cmds));
+  assert.deepEqual(JSON.parse(s.store[CMD_KEY]), { 'root@1.2.3.4:22': [{ name: '', text: cmds['root@1.2.3.4:22'][0].text }] });
+});
+
+test('[命令恢复] 命令存储写入失败时明确报错,不继续导入连接', () => {
+  const s = runImport([], {}, backup([PWD_CONN], COMMANDS), { cmdWriteFails: true });
+  assert.match(s.rec.alerts[0], /导入失败.*存储不可写/);
+  assert.equal(s.rec.cmdWrites, 0);
+  assert.equal(s.rec.persistCalls, 0);
+  assert.equal(s.rec.renders, 0);
+  assert.equal(s.state.conns.length, 0);
+});
+
+test('[命令备份] 完整往返恢复连接、密码和命令且不发起网络请求', () => {
+  const exp = run([PWD_CONN, KEY_CONN], { 'webssh.pass.c1': 'pwd-roundtrip', [CMD_KEY]: JSON.stringify(COMMANDS) });
+  exp.exportLocalData();
+  const imp = runImport([], {}, exp.rec.blobs[0].parts.join(''));
+  assert.deepEqual(JSON.parse(imp.store[CMD_KEY]), COMMANDS);
+  assert.equal(imp.store['webssh.pass.c1'], 'pwd-roundtrip');
+  assert.equal(imp.state.conns.length, 2);
+  assert.deepEqual(imp.rec.alerts.filter((msg) => msg.startsWith('NETWORK:')), []);
+});
+
+test('[命令存储] 同一浏览器来源更换网关部署机器后重新加载仍可读取原命令', () => {
+  const before = run([PWD_CONN], {});
+  before.setCmdsFor(PWD_CONN, COMMANDS['root@1.2.3.4:22']);
+  const saved = before.store[CMD_KEY];
+  const after = run([PWD_CONN], before.store);
+  assert.equal(after.location.origin, before.location.origin);
+  assert.deepEqual(JSON.parse(JSON.stringify(after.cmdsFor(PWD_CONN))), COMMANDS['root@1.2.3.4:22']);
+  assert.equal(after.store[CMD_KEY], saved);
+  assert.equal(after.rec.cmdWrites, 0, '重新加载不能覆盖原有命令');
+});
+
+// ============ 旧版全局命令数组 ============
+
+const LEGACY_COMMANDS = [{ name: '更新系统', text: 'apt update -y' }, { name: '查看磁盘', text: 'df -h' }];
+
+test('[旧版命令] 数组在不同 SSH 目标都可读取,页面读取不改写原存储', () => {
+  const raw = JSON.stringify(LEGACY_COMMANDS);
+  const s = run([PWD_CONN, KEY_CONN], { [CMD_KEY]: raw });
+  for (const conn of [PWD_CONN, KEY_CONN]) {
+    assert.deepEqual(JSON.parse(JSON.stringify(s.cmdsFor(conn))), LEGACY_COMMANDS);
+  }
+  assert.equal(s.store[CMD_KEY], raw);
+  assert.equal(s.rec.cmdWrites, 0);
+});
+
+test('[旧版命令] 命令框真实渲染函数显示旧数组中的命令', () => {
+  const s = run([PWD_CONN], { [CMD_KEY]: JSON.stringify(LEGACY_COMMANDS) });
+  const list = { innerHTML: '', querySelectorAll: () => [] };
+  s.el = (id) => id === 'cmd-list' ? list : null;
+  s.activeTab = () => ({ spec: PWD_CONN });
+  s.esc = String;
+  const start = APP_SRC.indexOf('function renderCmdPane() {');
+  const end = APP_SRC.indexOf('function cmdEditDialog(idx) {', start);
+  vm.runInContext(APP_SRC.slice(start, end), s);
+  s.renderCmdPane();
+  assert.match(list.innerHTML, /更新系统/);
+  assert.match(list.innerHTML, /apt update -y/);
+  assert.match(list.innerHTML, /df -h/);
+  assert.doesNotMatch(list.innerHTML, /还没有命令/);
+});
+
+test('[旧版命令] 编辑后保留共享语义,重新加载及切换目标不丢命令', () => {
+  const s = run([PWD_CONN, KEY_CONN], { [CMD_KEY]: JSON.stringify(LEGACY_COMMANDS) });
+  const edited = s.cmdsFor(PWD_CONN);
+  edited[0] = { name: '更新系统', text: 'apt update -y && apt upgrade -y' };
+  edited.push({ name: '当前用户', text: 'whoami' });
+  assert.equal(s.setCmdsFor(PWD_CONN, edited), true);
+  const expected = JSON.parse(JSON.stringify(edited));
+  assert.deepEqual(JSON.parse(s.store[CMD_KEY]), { '*': expected });
+  const reloaded = run([PWD_CONN, KEY_CONN], s.store);
+  assert.deepEqual(JSON.parse(JSON.stringify(reloaded.cmdsFor(KEY_CONN))), expected);
+});
+
+test('[旧版命令] 删除共享命令后其他目标同步,删除全部不会重新出现旧命令', () => {
+  const s = run([PWD_CONN, KEY_CONN], { [CMD_KEY]: JSON.stringify(LEGACY_COMMANDS) });
+  s.setCmdsFor(PWD_CONN, [LEGACY_COMMANDS[1]]);
+  assert.deepEqual(JSON.parse(JSON.stringify(s.cmdsFor(KEY_CONN))), [LEGACY_COMMANDS[1]]);
+  s.setCmdsFor(KEY_CONN, []);
+  const reloaded = run([PWD_CONN, KEY_CONN], s.store);
+  assert.deepEqual(JSON.parse(JSON.stringify(reloaded.cmdsFor(PWD_CONN))), []);
+  assert.deepEqual(JSON.parse(reloaded.store[CMD_KEY]), { '*': [] });
+});
+
+test('[旧版命令] 已有目标独立命令时仍优先使用自己的组,编辑不覆盖共享组', () => {
+  const key = 'root@1.2.3.4:22';
+  const custom = [{ name: '专用命令', text: 'pwd' }];
+  const s = run([PWD_CONN, KEY_CONN], { [CMD_KEY]: JSON.stringify({ '*': LEGACY_COMMANDS, [key]: custom }) });
+  assert.deepEqual(JSON.parse(JSON.stringify(s.cmdsFor(PWD_CONN))), custom);
+  assert.deepEqual(JSON.parse(JSON.stringify(s.cmdsFor(KEY_CONN))), LEGACY_COMMANDS);
+  s.setCmdsFor(PWD_CONN, []);
+  assert.deepEqual(JSON.parse(s.store[CMD_KEY]), { '*': LEGACY_COMMANDS, [key]: [] });
+  assert.deepEqual(JSON.parse(JSON.stringify(s.cmdsFor(PWD_CONN))), [], '空的独立组不能重新显示共享命令');
+});
+
+test('[旧版命令] 数组导出再导入恢复共享命令,导出不改写旧数据', () => {
+  const raw = JSON.stringify(LEGACY_COMMANDS);
+  const exp = run([PWD_CONN, KEY_CONN], { [CMD_KEY]: raw });
+  exp.exportLocalData();
+  assert.equal(exp.store[CMD_KEY], raw);
+  const backupText = exp.rec.blobs[0].parts.join('');
+  assert.deepEqual(JSON.parse(backupText).cmds, { '*': LEGACY_COMMANDS });
+  const imp = runImport([PWD_CONN, KEY_CONN], {}, backupText);
+  assert.deepEqual(JSON.parse(JSON.stringify(imp.cmdsFor(PWD_CONN))), LEGACY_COMMANDS);
+  assert.deepEqual(JSON.parse(JSON.stringify(imp.cmdsFor(KEY_CONN))), LEGACY_COMMANDS);
+  assert.equal(imp.rec.persistCalls, 0);
+});
+
+test('[旧版命令] 导入备份时保留并合并原数组,不会清空原共享命令', () => {
+  const additional = { name: '当前用户', text: 'whoami' };
+  const s = runImport([PWD_CONN], { [CMD_KEY]: JSON.stringify(LEGACY_COMMANDS) },
+    backup([PWD_CONN], { '*': [LEGACY_COMMANDS[0], additional] }));
+  assert.deepEqual(JSON.parse(s.store[CMD_KEY]), { '*': [...LEGACY_COMMANDS, additional] });
+  assert.match(s.rec.alerts[0], /恢复 1 条命令/);
 });

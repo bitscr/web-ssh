@@ -317,8 +317,6 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-// listenAddr 监听地址:本项目单实例部署,写死 0.0.0.0:23456,无 CLI/env 配置
-
 // IntEnv 读取环境整数,非法时回退默认值。
 func IntEnv(key string, def int) int {
 	if v := os.Getenv(key); v != "" {

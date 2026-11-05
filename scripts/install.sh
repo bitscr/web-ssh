@@ -14,7 +14,7 @@
 #   4. 写 systemd 单元 web-ssh.service,enable --now
 #   5. 健康检查 127.0.0.1:23456
 #
-# 二进制内置监听 0.0.0.0:23456,无启动参数。
+# 二进制内置监听 127.0.0.1:23456,无启动参数。
 set -euo pipefail
 
 BIN_DIR=/opt/web-ssh
@@ -105,7 +105,8 @@ for _ in $(seq 1 10); do
 done
 if [ "$ok" = 1 ]; then
   log "✅ 部署完成"
-  log "   访问: http://<服务器IP>:23456/"
+  log "   监听: http://127.0.0.1:23456/（仅本机）"
+  log "   请将域名的 HTTPS 反向代理指向 127.0.0.1:23456"
   log "   服务: systemctl status ${SERVICE_NAME}"
 else
   die "健康检查失败: 127.0.0.1:23456 无响应(查看 systemctl status ${SERVICE_NAME} / journalctl -u ${SERVICE_NAME})" 3
