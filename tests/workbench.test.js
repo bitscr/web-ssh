@@ -218,16 +218,59 @@ test('复制/剪切后会重渲染,让粘贴按钮立刻变可用', () => {
     '剪切后应 renderFtp');
 });
 
-test('bindFtpDropzone 完整处理四个拖拽事件', () => {
-  const body = slice('function bindFtpDropzone(zone) {', 'function hasFiles(');
-  for (const ev of ['dragenter', 'dragover', 'dragleave', 'drop']) {
-    assert.ok(body.includes("'" + ev + "'"), 'bindFtpDropzone 缺少 ' + ev);
+test('本地文件落在列表或提示条只上传一次到当前目录，不抢远端移动', async () => {
+  const nodes = { 'ftp-embed': {} }, uploads = [], errors = [], moves = [], menus = [];
+  for (const id of ['ftp-body', 'ftp-dropzone']) {
+    const classes = new Set();
+    nodes[id] = Object.assign(new EventTarget(), {
+      dataset: {}, closest: () => null, querySelectorAll: () => [],
+      classList: { add: c => classes.add(c), remove: c => classes.delete(c), contains: c => classes.has(c) }
+    });
   }
-  // drop 接到 ftpUploadFiles(带 state.ftp 守卫 + 统一落到当前目录),
-  // 它再逐个调 uploadOneFile,见下方 XHR 测试。
-  assert.ok(body.includes('ftpUploadFiles(files)'), 'drop 未接上传');
-  const fanout = slice('function ftpUploadFiles(files) {', '// 单文件上传,带进度条');
-  assert.ok(fanout.includes('uploadOneFile(file, dir)'), 'ftpUploadFiles 未逐个接 uploadOneFile');
+  const sb = run(slice('function openFileManager(spec, embedded) {', '// 把拖拽中的路径移动到') +
+    slice('function ftpUploadFiles(files) {', '// 单文件上传,带进度条') + slice('function bindFtpDropzone(zone) {', 'function showFtpErr('), {
+    state: { ftp: null }, el: id => nodes[id], esc: String, selectedFtpPaths: () => [], bindFtpMarquee() {},
+    fetch: async () => ({ ok: true, j: { token: 'sftp' } }), parseApiResponse: r => r, ftpList() {},
+    uploadOneFile: (file, dir) => uploads.push([file.name, dir]), showFtpErr: msg => errors.push(msg),
+    ftpMoveTo: dir => moves.push(dir), showFtpContext: (x, y, blank) => menus.push(blank)
+  });
+  function drag(node, type, dataTransfer) {
+    const e = Object.assign(new Event(type, { cancelable: true }), { dataTransfer });
+    node.dispatchEvent(e);
+    return e;
+  }
+  sb.openFileManager({ host: 'test', user: 'test' }, true);
+  const body = nodes['ftp-body'], hint = nodes['ftp-dropzone'];
+  const files = [{ name: 'a.txt' }, { name: 'b.txt' }];
+  drag(hint, 'drop', { files });
+  assert.match(errors[0], /SFTP 尚未连接/);
+  await new Promise(resolve => setImmediate(resolve));
+  sb.state.ftp.cwd = '/incoming';
+  sb.renderFtp();
+  sb.renderFtp(); // 列表刷新不会解绑或叠加上传监听
+  body.dispatchEvent(new Event('contextmenu', { cancelable: true }));
+  assert.deepStrictEqual(menus, [true], '上传监听不应占用列表自身的绑定标记');
+  for (const [node, types] of [[body, ['Files']], [hint, []]]) {
+    const hover = { types, items: [{ kind: 'file' }], files: [] };
+    drag(node, 'dragenter', hover);
+    assert.ok(node.classList.contains('dragover'));
+    assert.ok(drag(node, 'dragover', hover).defaultPrevented);
+    assert.equal(hover.dropEffect, 'copy');
+    drag(node, 'dragleave', {});
+    assert.ok(!node.classList.contains('dragover'));
+    assert.ok(drag(node, 'drop', { files }).defaultPrevented);
+  }
+  const expected = files.map(f => [f.name, '/incoming']);
+  assert.deepStrictEqual(uploads, [...expected, ...expected]);
+  const text = { types: ['text/plain'], items: [{ kind: 'string' }], files: [] };
+  assert.ok(!drag(body, 'dragover', text).defaultPrevented);
+  assert.ok(!drag(body, 'drop', text).defaultPrevented);
+  body.dataset.dragging = '1';
+  drag(body, 'dragover', text);
+  drag(body, 'drop', text);
+  assert.equal(text.dropEffect, 'move');
+  assert.deepStrictEqual(moves, [null]);
+  assert.equal(uploads.length, 4);
 });
 
 test('上传走 XHR,旧的 fetch 上传路径已移除', () => {
@@ -277,10 +320,84 @@ test('openFileManager 按 host 区分会话,activateTab 不再靠 !state.ftp 守
   assert.ok(!activate.includes('&& !state.ftp'), 'activateTab 仍有 !state.ftp 守卫');
 });
 
-test('closeFtp 支持 keepState:只拆 UI 保留会话,资源条继续可用', () => {
-  const body = slice('function closeFtp(', 'function ftpReady(');
-  assert.ok(body.includes('keepState'), 'closeFtp 不支持 keepState');
-  assert.ok(body.includes('state.ftp = null'), 'closeFtp 未清理 state');
+test('重开文件弹窗复用 SFTP 会话并显示原目录，退出工作台才清理会话', () => {
+  let mounted = true;
+  const ftp = { specKey: 'test@host:22', token: 'sftp', cwd: '/incoming' }, rendered = [];
+  const nodes = { 'ftp-screen': { remove() { mounted = false; } }, 'ftp-body': {}, 'ftp-dropzone': {} };
+  const sb = run(slice('function openFileManager(spec, embedded) {', 'function ftpReady() {'), {
+    state: { ftp }, el: id => mounted && nodes[id], document: { createElement: () => ({}) },
+    app: { appendChild() { mounted = true; } }, bindFtpDropzone() {}, renderFtp: () => rendered.push(sb.state.ftp.cwd),
+    fetch: () => assert.fail('不应重新建立 SFTP 会话')
+  });
+  sb.closeFtp(true);
+  assert.equal(mounted, false);
+  assert.strictEqual(sb.state.ftp, ftp);
+  sb.openFileManager({ user: 'test', host: 'host' }, false);
+  assert.equal(mounted, true);
+  assert.deepStrictEqual(rendered, ['/incoming']);
+  sb.closeFtp();
+  assert.strictEqual(sb.state.ftp, null);
+});
+
+test('断线后回车在原终端重连：保留输出、失败可重试、输入和尺寸只发往新连接', async () => {
+  const requests = [], sockets = [];
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  let label;
+  class Socket {
+    static OPEN = 1;
+    constructor(url) { this.url = url; this.readyState = 0; this.sent = []; sockets.push(this); }
+    send(data) { this.sent.push(data); }
+    open() { this.readyState = Socket.OPEN; this.onopen(); }
+    close() { this.readyState = 3; this.onclose(); }
+  }
+  class Term {
+    rows = 24; cols = 80; output = '';
+    open() {} loadAddon() {} focus() {}
+    onData(fn) { this.input = fn; }
+    write(data) { this.output += data; }
+  }
+  const nodes = { 'term-hosts': { appendChild() {} }, 'wb-tabbar': { querySelectorAll: () => [] } };
+  const sb = run(slice('var tabSeq = 0;', '// ---------- 终端剪贴板 ----------') +
+    slice('function renderTabStatus(tab) {', 'function setStatus('), {
+    state: { tabs: [] }, el: id => nodes[id], document: { createElement: () => new EventTarget() },
+    window: { innerWidth: 600 }, esc: String, attachClipboardHandlers() {}, refreshMonitor() {},
+    refitActiveTerminal: () => sb.activeTab().fitHandler(), setStatus: msg => { label = msg; },
+    WebSocket: Socket, Terminal: Term, FitAddon: { FitAddon: class { fit() {} } }, Blob,
+    setInterval() {}, clearInterval() {}, location: { protocol: 'http:', host: 'local.test' },
+    parseApiResponse: r => r, fetch: async (url, opts) => {
+      assert.equal(url, '/api/session');
+      requests.push(JSON.parse(opts.body));
+      return requests.length === 2 ? { ok: false, j: { error: 'offline' } } : { ok: true, j: { token: 't' + requests.length } };
+    }
+  });
+  const spec = { host: 'host.test', user: 'test', password: '' };
+  const tab = sb.addTab(spec), term = tab.term;
+  await tick();
+  const first = sockets[0];
+  first.open();
+  first.onmessage({ data: '旧输出' });
+  term.input('p'); term.input('\r');
+  first.close();
+  sb.activateTab(tab.id);
+  assert.match(label, /连接已断开.*按回车重连/);
+  term.input('x'); term.input('\r'); term.input('\r');
+  assert.equal(requests.length, 2);
+  await tick();
+  assert.match(label, /offline.*按回车重连/);
+  term.input('\r');
+  await tick();
+  term.input('\r'); // WebSocket 正在握手,也不能重复创建会话
+  assert.deepStrictEqual(requests, [spec, spec, spec]);
+  const second = sockets[1];
+  assert.match(second.url, /token=t3$/);
+  second.open();
+  second.onmessage({ data: '新输出' });
+  term.input('p'); term.input('\r'); tab.fitHandler();
+  assert.strictEqual(tab.term, term);
+  assert.match(term.output, /旧输出\s+新输出/);
+  assert.deepStrictEqual(first.sent, ['r:24:80', 'p', '\r']);
+  assert.deepStrictEqual(second.sent, ['r:24:80', 'p', '\r', 'r:24:80']);
+  assert.match(label, /已连接 host\.test/);
 });
 
 // ---------- 对齐 komari 的终端剪贴板语义 ----------
@@ -594,7 +711,7 @@ test('搜索条与资源条开合同样重排终端(同一类缺陷)', () => {
 });
 
 test('切标签复用同一个重排函数,不再内联 fit', () => {
-  assert.ok(APP.indexOf('refitActiveTerminal();\n      tab.term.focus();') > 0,
+  assert.match(slice('function activateTab(id) {', 'function renameTab(id) {'), /refitActiveTerminal\(\);\s+tab\.term\.focus\(\);/,
     'activateTab 应复用 refitActiveTerminal');
 });
 

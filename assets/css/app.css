@@ -396,6 +396,7 @@ select option { background: var(--panel); color: var(--text); }
   font-size: 11px; text-align: center; transition: border-color .15s, background .15s;
 }
 .ftp-dropzone-line.dragover { border-color: var(--accent); background: var(--accent-soft); }
+.ftp-body.dragover { outline: 1px dashed var(--accent); outline-offset: -2px; }
 
 /* 窄侧栏(约 200px)下勾选框会挤爆这一行,允许换行比横向溢出好 */
 .ftp-searchrow { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 5px 6px; border-bottom: 1px solid var(--border); }

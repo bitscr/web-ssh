@@ -112,6 +112,7 @@
 
   // ---------- 渲染 ----------
   var app = el('app');
+  window.addEventListener('resize', refitActiveTerminal);
   document.addEventListener('keydown', function (e) {
     if (state.view === 'home' && e.key === '/' && !e.target.closest('input, textarea, select')) {
       e.preventDefault();
@@ -928,15 +929,16 @@
     var host = document.createElement('div');
     host.className = 'term-host';
     host.id = 'host-' + id;
-    host.style.display = 'none';
     el('term-hosts').appendChild(host);
-    renderTabbar();
+    initTerminal(tab, host);
     activateTab(id);
     createSession(tab);
     return tab;
   }
 
   function createSession(tab) {
+    tab.status = 'connecting';
+    renderTabbar();
     fetch('/api/session', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -944,14 +946,14 @@
     }).then(parseApiResponse)
       .then(function (r) {
         if (!r.ok) throw new Error(r.j.error || '会话创建失败');
+        if (!state.tabs.includes(tab)) return; // 等待连接时可能已经关闭了标签
         tab.sess = r.j;
         tab.fingerprint = r.j.fingerprint;
-        tab.status = 'open';
-        startTerminal(tab);
+        openTerminalSocket(tab);
       })
       .catch(function (err) {
         tab.status = 'error';
-        if (tab.id === state.activeTabId) setStatus('连接失败: ' + err.message, true);
+        tab.error = err.message;
         renderTabbar();
       });
   }
@@ -971,15 +973,10 @@
       if (h) h.style.display = (t.id === id) ? '' : 'none';
     });
     renderTabbar();
-    if (tab.status === 'error') setStatus('连接失败', true);
-    else if (tab.status === 'open') setStatus('已连接 ' + (tab.spec.host || ''), false);
 
     if (tab.term) {
       refitActiveTerminal();
       tab.term.focus();
-      if (tab.ws && tab.ws.readyState === WebSocket.OPEN) {
-        tab.ws.send('r:' + tab.term.rows + ':' + tab.term.cols);
-      }
     }
     // 桌面端每次切标签都校准右侧面板:同一目标复用会话,换了目标自动重连
     if (window.innerWidth >= 900) openFileManager(tab.spec, true);
@@ -1029,8 +1026,10 @@
 
   function renderTabbar() {
     var bar = el('wb-tabbar'); if (!bar) return;
+    var current = activeTab();
+    if (current) renderTabStatus(current);
     bar.innerHTML = state.tabs.map(function (t) {
-      var cls = 'wb-tab' + (t.id === state.activeTabId ? ' active' : '') + (t.status === 'error' ? ' err' : '');
+      var cls = 'wb-tab' + (t.id === state.activeTabId ? ' active' : '') + (t.status === 'closed' || t.status === 'error' ? ' err' : '');
       return '<div class="' + cls + '" data-id="' + t.id + '" draggable="true" title="双击重命名,可拖拽排序">' +
         '<span class="wb-tab-dot"></span>' +
         '<span class="wb-tab-name">' + esc(t.name) + '</span>' +
@@ -1077,10 +1076,8 @@
     renderTabbar();
   }
 
-  function startTerminal(tab) {
-    var host = el('host-' + tab.id);
-    if (!host) return;
-
+  // 终端和回滚缓冲属于标签,不随 SSH 会话重建。
+  function initTerminal(tab, host) {
     var term = new Terminal({
       cursorBlink: true,
       cursorStyle: 'bar',
@@ -1104,22 +1101,48 @@
     }
     term.open(host);
     tab.term = term; tab.fit = fit;
-    if (tab.id === state.activeTabId) { try { fit.fit(); } catch (e) {} term.focus(); }
 
+    attachClipboardHandlers(tab);
+    // 右键:有选中→复制,无选中→粘贴
+    host.addEventListener('contextmenu', function (ev) {
+      ev.preventDefault();
+      if (term.hasSelection()) copySelection(tab); else pasteClipboard(tab);
+    });
+
+    term.onData(function (data) {
+      if (tab.ws && tab.ws.readyState === WebSocket.OPEN) tab.ws.send(data);
+      else if (data === '\r' && (tab.status === 'closed' || tab.status === 'error')) {
+        term.write('\r\n');
+        createSession(tab);
+      }
+    });
+
+    // 尺寸同步(仅当前标签)
+    tab.fitHandler = function () {
+      try { fit.fit(); } catch (e) {}
+      if (tab.ws && tab.ws.readyState === WebSocket.OPEN) tab.ws.send('r:' + term.rows + ':' + term.cols);
+    };
+  }
+
+  function openTerminalSocket(tab) {
+    var term = tab.term;
     // WS 地址
     var proto = location.protocol === 'https:' ? 'wss' : 'ws';
     var ws = new WebSocket(proto + '://' + location.host + '/ws/term?token=' + encodeURIComponent(tab.sess.token));
     tab.ws = ws;
+    if (tab.id === state.activeTabId) {
+      state.ws = ws;
+      state.active = { spec: tab.spec, token: tab.sess.token, fingerprint: tab.fingerprint };
+    }
 
     // 应用层心跳:每 20s 发一个文本帧,防止后台标签页/反向代理吞掉 WS 控制帧误判断线。
     var hbTimer = setInterval(function () {
       if (ws.readyState === WebSocket.OPEN) ws.send('ping');
     }, 20000);
-    ws.addEventListener('close', function () { clearInterval(hbTimer); });
 
     ws.onopen = function () {
       tab.status = 'open';
-      if (tab.id === state.activeTabId) setStatus('已连接 ' + tab.sess.host, false);
+      renderTabbar();
       ws.send('r:' + term.rows + ':' + term.cols);
       if (tab.spec.command) {
         setTimeout(function () { if (ws.readyState === WebSocket.OPEN) ws.send(tab.spec.command + '\r'); }, 800);
@@ -1136,34 +1159,13 @@
       }
     };
     ws.onclose = function () {
+      clearInterval(hbTimer);
       tab.status = 'closed';
-      if (tab.id === state.activeTabId) setStatus('连接已断开', true);
       renderTabbar();
     };
     ws.onerror = function () {
       if (tab.id === state.activeTabId) setStatus('WebSocket 错误', true);
     };
-
-    attachClipboardHandlers(tab);
-    // 右键:有选中→复制,无选中→粘贴
-    host.addEventListener('contextmenu', function (ev) {
-      ev.preventDefault();
-      if (term.hasSelection()) copySelection(tab); else pasteClipboard(tab);
-    });
-
-    // 输入 → WS
-    term.onData(function (data) {
-      if (ws.readyState === WebSocket.OPEN) ws.send(data);
-    });
-
-    // 尺寸同步(仅当前标签)
-    tab.fitHandler = function () {
-      if (tab.id !== state.activeTabId) return;
-      try { fit.fit(); } catch (e) {}
-      if (ws.readyState === WebSocket.OPEN) ws.send('r:' + term.rows + ':' + term.cols);
-    };
-    window.addEventListener('resize', tab.fitHandler);
-    tab.fitHandler();
   }
 
   // ---------- 终端剪贴板 ----------
@@ -1227,7 +1229,7 @@
     if (tab.id !== state.activeTabId) return;
     setStatus('浏览器拒绝了剪贴板读取(需 HTTPS 或授权),可改用右键菜单或本地粘贴', true);
     setTimeout(function () {
-      if (tab.id === state.activeTabId) setStatus('已连接', false);
+      if (tab.id === state.activeTabId) renderTabStatus(tab);
     }, 3000);
   }
 
@@ -1542,6 +1544,12 @@
     });
   }
 
+  function renderTabStatus(tab) {
+    if (tab.status === 'open') setStatus('已连接 ' + tab.spec.host, false);
+    else if (tab.status === 'connecting') setStatus('正在建立 SSH 会话...', false);
+    else setStatus((tab.status === 'closed' ? '连接已断开' : '连接失败: ' + tab.error) + '，在终端按回车重连', true);
+  }
+
   function setStatus(msg, isErr) {
     var s = el('status'); if (s) s.textContent = msg;
     var dot = el('dot'); if (dot) dot.className = 'dot' + (isErr ? ' err' : '');
@@ -1627,6 +1635,7 @@
       runFtpAct(b.dataset.act, b.dataset.path);
     });
     bindFtpDropzone(el('ftp-body'));
+    bindFtpDropzone(el('ftp-dropzone'));
     if (fileInput) fileInput.addEventListener('change', function (e) {
       var files = e.target.files;
       if (!files || !files.length) return;
@@ -1655,6 +1664,8 @@
           ftpList('/');
         })
         .catch(function (err) { showFtpErr(err.message); });
+    } else {
+      renderFtp(); // 重开文件弹窗时,把已有会话的目录渲染到新的列表节点
     }
   }
 
@@ -2610,7 +2621,8 @@
   }
 
   function ftpUploadFiles(files) {
-    var ftp = state.ftp; if (!ftp) return;
+    var ftp = state.ftp;
+    if (!ftp) { showFtpErr('SFTP 尚未连接，暂时无法上传文件'); return; }
     var dir = ftp.cwd || '/';
     Array.prototype.forEach.call(files, function (file) { uploadOneFile(file, dir); });
   }
@@ -2618,7 +2630,7 @@
   // 单文件上传,带进度条。必须用 XHR:fetch 拿不到上传(upload)进度。
   // 进度条渲染在列表上方的 #ftp-uploads 容器里,ftpList 只刷 #ftp-body,互不干扰。
   function uploadOneFile(file, dir) {
-    var ftp = state.ftp; if (!ftp) return;
+    var ftp = state.ftp;
     var wrap = el('ftp-uploads');
     if (!wrap) return;
 
@@ -2665,8 +2677,6 @@
 
   // 拖拽上传。只认文件拖拽,文本/链接拖进来时不拦截(不 preventDefault)。
   function bindFtpDropzone(zone) {
-    if (!zone || zone.dataset.bound) return;
-    zone.dataset.bound = '1';
     var depth = 0;
     zone.addEventListener('dragenter', function (e) {
       if (!hasFiles(e)) return;
@@ -2677,26 +2687,25 @@
     zone.addEventListener('dragover', function (e) {
       if (!hasFiles(e)) return;
       e.preventDefault();
-      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+      e.dataTransfer.dropEffect = 'copy';
     });
-    zone.addEventListener('dragleave', function (e) {
-      if (!hasFiles(e)) return;
-      depth = Math.max(0, depth - 1);
-      if (!depth) zone.classList.remove('dragover');
+    zone.addEventListener('dragleave', function () {
+      if (depth > 0 && --depth === 0) zone.classList.remove('dragover');
     });
     zone.addEventListener('drop', function (e) {
-      if (!hasFiles(e)) return;
+      var files = e.dataTransfer.files;
+      if (!files.length) return;
       e.preventDefault();
       depth = 0;
       zone.classList.remove('dragover');
-      var files = e.dataTransfer && e.dataTransfer.files;
-      if (files && files.length) ftpUploadFiles(files);
+      ftpUploadFiles(files);
     });
   }
 
   function hasFiles(e) {
-    var dt = e && e.dataTransfer;
-    return !!(dt && dt.types && Array.prototype.indexOf.call(dt.types, 'Files') !== -1);
+    // 放下之前 files 可以为空,此时用拖入项的类型判断。
+    var dt = e.dataTransfer;
+    return dt.types.includes('Files') || Array.from(dt.items).some(function (item) { return item.kind === 'file'; });
   }
 
   function showFtpErr(msg) {
