@@ -229,11 +229,19 @@ func Handler(reg *Registry, fileReg *FileRegistry, version string, checkOrigin b
 		if port == 0 {
 			port = 22
 		}
-		pass := q.Get("pass")
-		if pass != "" {
+		pass, hasPass := q["pass"]
+		if !hasPass {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "快捷链接需要 host/user/pass 参数"})
+			return
+		}
+		passValue := ""
+		if len(pass) > 0 {
+			passValue = pass[0]
+		}
+		if passValue != "" {
 			// base64 解码
-			if b, err := base64.StdEncoding.DecodeString(pass); err == nil {
-				pass = string(b)
+			if b, err := base64.StdEncoding.DecodeString(passValue); err == nil {
+				passValue = string(b)
 			}
 		}
 		spec := sshx.ConnSpec{
@@ -242,12 +250,8 @@ func Handler(reg *Registry, fileReg *FileRegistry, version string, checkOrigin b
 			Port:     port,
 			User:     user,
 			AuthType: "password",
-			Password: pass,
+			Password: passValue,
 			Command:  q.Get("cmd"),
-		}
-		if spec.Password == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "快捷链接需要 host/user/pass 参数"})
-			return
 		}
 		s, err := reg.Create(spec)
 		if err != nil {
@@ -270,8 +274,8 @@ func Handler(reg *Registry, fileReg *FileRegistry, version string, checkOrigin b
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体无效: " + err.Error()})
 			return
 		}
-		if spec.Host == "" || spec.User == "" || (spec.Password == "" && spec.PrivateKey == "") {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "host/user/凭据不能为空"})
+		if !validConnSpec(spec) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "host/user 不能为空，或认证方式/私钥无效"})
 			return
 		}
 		s, err := reg.Create(spec)
@@ -309,6 +313,20 @@ func Handler(reg *Registry, fileReg *FileRegistry, version string, checkOrigin b
 	})
 
 	return mux
+}
+
+func validConnSpec(spec sshx.ConnSpec) bool {
+	if spec.Host == "" || spec.User == "" {
+		return false
+	}
+	switch spec.AuthType {
+	case "", "password":
+		return true // 空密码是有效的密码认证凭据。
+	case "key":
+		return spec.PrivateKey != ""
+	default:
+		return false
+	}
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

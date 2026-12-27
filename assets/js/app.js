@@ -245,7 +245,6 @@
     var savePass = el('h-savepass').checked;
 
     if (!host) { showErr(errBox, '主机地址不能为空'); return; }
-    if (authType === 'password' && !password) { showErr(errBox, '密码不能为空'); return; }
     if (authType === 'key' && !privateKey.trim()) { showErr(errBox, '私钥不能为空'); return; }
 
     // 先建会话验证凭据(成功才保存)
@@ -274,8 +273,8 @@
           savePass: savePass
         };
         if (authType === 'password') {
-          conn.hasPass = !!password;
-          if (savePass && password) savePassToLS(conn.id, password);
+          conn.hasPass = true;
+          if (savePass) savePassToLS(conn.id, password);
           if (!savePass) clearSavedPass(conn.id);
         } else {
           conn.hasPass = false;
@@ -393,7 +392,6 @@
 
     if (!host) { showErr(errBox, '主机地址不能为空'); return; }
     if (!user) { showErr(errBox, '用户名不能为空'); return; }
-    if (authType === 'password' && !password) { showErr(errBox, '密码不能为空'); return; }
     if (authType === 'key' && !privateKey.trim()) { showErr(errBox, '私钥不能为空'); return; }
 
     var conn = {
@@ -404,8 +402,8 @@
       savePass: savePass
     };
     if (authType === 'password') {
-      conn.hasPass = !!password;
-      if (savePass && password) savePassToLS(conn.id, password);
+      conn.hasPass = true;
+      if (savePass) savePassToLS(conn.id, password);
       if (!savePass) clearSavedPass(conn.id);
       // password 不进 conns 记录(不落 localStorage),会话时再取
     } else {
@@ -425,7 +423,10 @@
     el('editor-screen').remove();
 
     // 保存后立即连接(新建时);编辑时留在列表
-    if (!existing) { connect(conn.id); }
+    if (!existing) {
+      if (authType === 'password' && !savePass) sessionPwdMap[conn.id] = password;
+      connect(conn.id);
+    }
     else { renderHome(); }
   }
 
@@ -478,7 +479,16 @@
     if (conn.authType === 'key') {
       spec.privateKey = conn.privateKey || ''; spec.passphrase = conn.passphrase || '';
     } else {
-      spec.password = conn.savePass ? getSavedPass(conn.id) : '';
+      if (conn.savePass) {
+        if (localStorage.getItem(LS_PASS_PREFIX + conn.id) === null) {
+          openEditor(conn.id);
+          return null;
+        }
+        spec.password = getSavedPass(conn.id);
+      } else {
+        spec.password = sessionPwd(conn.id);
+      }
+      if (spec.password === null) return null;
     }
     return spec;
   }
@@ -487,6 +497,7 @@
     var conn = state.conns.find(function (c) { return c.id === id; });
     if (!conn) return;
     var spec = specFromConn(conn);
+    if (!spec) return;
     var url = location.origin + location.pathname + '#conn=' + encodeURIComponent(JSON.stringify(spec));
     var w = window.open(url, '_blank');
     if (!w) alert('浏览器阻止了新窗口打开,请允许弹窗');
@@ -532,6 +543,7 @@
         var conn = state.conns.find(function (c) { return c.id === b.dataset.id; });
         if (!conn) return;
         var spec = specFromConn(conn);
+        if (!spec) return;
         scr.remove();
         // 已有同机标签则聚焦它,避免重复连同一台
         var dup = findDuplicateTab(spec);
@@ -551,10 +563,10 @@
       alert('密钥方式登录不支持生成快捷链接,请改用密码方式登录');
       return;
     }
-    var pass = conn.savePass ? getSavedPass(id) : '';
-    if (!pass) {
+    var pass = conn.savePass && localStorage.getItem(LS_PASS_PREFIX + id) !== null ? getSavedPass(id) : null;
+    if (pass === null) {
       pass = prompt('输入 ' + conn.host + ' 的密码(将包含在链接中):');
-      if (!pass) return;
+      if (pass === null) return;
     }
     var params = new URLSearchParams();
     params.set('host', conn.host);
@@ -607,7 +619,7 @@
   function connectFromUrl() {
     var q = new URLSearchParams(location.search);
     var host = q.get('host'), user = q.get('user'), pass = q.get('pass');
-    if (!host || !user || !pass) return;
+    if (!host || !user || !q.has('pass')) return;
     var port = parseInt(q.get('port'), 10) || 22;
     try {
       pass = decodeURIComponent(escape(atob(pass))); // base64 → UTF-8
@@ -756,9 +768,9 @@
       if (!rec.id || takenIds[rec.id]) rec.id = uid();   // id 冲突就换新的,绝不覆盖已有记录
       takenIds[rec.id] = true;
       if (rec.authType === 'password') {
-        rec.hasPass = !!item.password;
-        rec.savePass = item.savePass !== false && !!item.password;
-        if (item.password) savePassToLS(rec.id, item.password); else clearSavedPass(rec.id);
+        rec.hasPass = item.hasPass === true || !!item.password;
+        rec.savePass = item.savePass !== false && rec.hasPass;
+        if (rec.savePass) savePassToLS(rec.id, item.password); else clearSavedPass(rec.id);
       } else {
         rec.hasPass = false;                              // 与新建密钥连接时保持一致
       }
@@ -837,7 +849,10 @@
     } else {
       spec.authType = 'password';
       spec.password = conn.savePass ? getSavedPass(id) : sessionPwd(id);
-      if (!spec.password) { alert('没有该连接的密码(未保存凭据)。请编辑连接并输入密码。'); openEditor(id); return; }
+      if (spec.password === null) return;
+      if (conn.savePass && localStorage.getItem(LS_PASS_PREFIX + id) === null) {
+        alert('没有该连接的密码(未保存凭据)。请编辑连接并输入密码。'); openEditor(id); return;
+      }
     }
 
     // 进入连接中界面
@@ -849,7 +864,8 @@
   function sessionPwd(id) {
     if (sessionPwdMap[id] !== undefined) return sessionPwdMap[id];
     var p = prompt('输入 ' + id + ' 的 SSH 密码:');
-    sessionPwdMap[id] = p || '';
+    if (p === null) return null;
+    sessionPwdMap[id] = p;
     return sessionPwdMap[id];
   }
 
@@ -2748,7 +2764,8 @@
   if (m) {
     try { hashConn = JSON.parse(decodeURIComponent(m[1])); } catch (e) { hashConn = null; }
   }
-  if (hashConn && hashConn.host && hashConn.user && (hashConn.password || hashConn.privateKey)) {
+  if (hashConn && hashConn.host && hashConn.user &&
+      (hashConn.authType === 'key' ? !!hashConn.privateKey : typeof hashConn.password === 'string')) {
     var hspec = {
       name: hashConn.name || hashConn.host,
       host: hashConn.host, port: hashConn.port || 22, user: hashConn.user,

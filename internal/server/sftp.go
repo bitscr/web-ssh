@@ -260,8 +260,8 @@ func (api *FileAPI) Connect(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体无效: " + err.Error()})
 		return
 	}
-	if spec.Host == "" || spec.User == "" || (spec.Password == "" && spec.PrivateKey == "") {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "host/user/凭据不能为空"})
+	if !validConnSpec(spec) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "host/user 不能为空，或认证方式/私钥无效"})
 		return
 	}
 	s, token, err := api.reg.Create(spec)

@@ -252,6 +252,16 @@ test('[导入] 合法备份写入 localStorage,密码拆回独立键、不进连
   assert.match(s.rec.alerts.join('\n') + s.rec.confirms.join('\n'), /导入 1 条/);
 });
 
+test('[导入] 空密码作为已配置凭据保留并写入独立键', () => {
+  const emptyPassConn = Object.assign({}, PWD_CONN, { password: '' });
+  const s = runImport([], {}, backup([emptyPassConn]));
+
+  const stored = JSON.parse(s.store[LS_KEY]);
+  assert.equal(stored[0].hasPass, true);
+  assert.equal(stored[0].savePass, true);
+  assert.equal(s.store[LS_PASS_PREFIX + stored[0].id], '');
+});
+
 test('[导入] 重复连接被跳过,不重复堆', () => {
   const existing = Object.assign({}, PWD_CONN);
   const s = runImport([existing], { 'webssh.pass.c1': 'old' },

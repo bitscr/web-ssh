@@ -1093,3 +1093,58 @@ test('行号槽保留换行且与文本框并排,字号行高一致', () => {
   assert.strictEqual(sizeOf(font[1]), sizeOf(contentFont[1]), '行号与正文的字号必须一致');
   assert.strictEqual(lineOf(font[1]), lineOf(contentFont[1]), '行号与正文的行高必须一致');
 });
+
+test('快速连接允许空密码并按空字符串保存', async () => {
+  const fields = {
+    'h-name': { value: '' }, 'h-host': { value: 'vps.example' }, 'h-user': { value: 'root' },
+    'h-port': { value: '22' }, 'h-auth': { value: 'password' }, 'h-pass': { value: '' },
+    'h-key': { value: '' }, 'h-passphrase': { value: '' }, 'h-cmd': { value: '' },
+    'h-savepass': { checked: true }, 'home-err': { style: {} }, 'conn-list': null
+  };
+  const saved = {};
+  const rec = {};
+  const sb = run(slice('function quickConnect() {', 'function openEditor(id) {'), {
+    el: (id) => fields[id],
+    showErr: (box, message) => { box.message = message; box.style.display = 'block'; },
+    state: { conns: [] }, uid: () => 'c-empty',
+    savePassToLS: (id, pass) => { saved[id] = pass; }, clearSavedPass: (id) => { delete saved[id]; },
+    persistConns: () => { rec.persisted = true; },
+    parseApiResponse: (response) => Promise.resolve(response),
+    fetch: (url, options) => { rec.url = url; rec.spec = JSON.parse(options.body); return Promise.resolve({ ok: true, j: {} }); },
+    location: { protocol: 'http:', origin: 'http://localhost', pathname: '/' },
+    window: { open: (url) => { rec.windowUrl = url; return {}; } }, alert: () => {}
+  });
+
+  sb.quickConnect();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(rec.spec.password, '');
+  assert.equal(sb.state.conns[0].hasPass, true);
+  assert.equal(Object.prototype.hasOwnProperty.call(saved, 'c-empty'), true);
+  assert.equal(saved['c-empty'], '');
+  assert.ok(rec.windowUrl.includes('#conn='));
+});
+
+test('已保存的空密码连接可继续打开终端', () => {
+  let opened;
+  const sb = run(slice('function connect(id) {', 'function openTerminal(spec, conn) {'), {
+    state: { conns: [{ id: 'c-empty', name: 'VPS', host: 'vps.example', user: 'root', port: 22, authType: 'password', savePass: true, hasPass: true }] },
+    LS_PASS_PREFIX: 'webssh.pass.',
+    localStorage: { getItem: () => '' }, getSavedPass: () => '',
+    openTerminal: (spec, conn) => { opened = { spec, conn }; }, alert: () => {}, openEditor: () => {}
+  });
+  sb.connect('c-empty');
+  assert.equal(opened.spec.password, '');
+});
+
+test('新标签页启动时把空密码识别为有效的密码认证凭据', () => {
+  let opened;
+  const payload = encodeURIComponent(JSON.stringify({
+    name: 'VPS', host: 'vps.example', user: 'root', authType: 'password', password: ''
+  }));
+  run(slice('var hashConn = null;', '})();'), {
+    location: { hash: '#conn=' + payload, search: '' },
+    openTerminal: (spec, conn) => { opened = { spec, conn }; },
+    renderHome: () => assert.fail('空密码连接不应回到首页')
+  });
+  assert.equal(opened.spec.password, '');
+});
