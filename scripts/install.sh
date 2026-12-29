@@ -14,7 +14,7 @@
 #   4. 写 systemd 单元 web-ssh.service,enable --now
 #   5. 健康检查 127.0.0.1:23456
 #
-# 二进制内置监听 127.0.0.1:23456,无启动参数。
+# 二进制内置监听 127.0.0.1:23456;服务单元同时设置 CPU、内存、进程数和文件描述符上限。
 set -euo pipefail
 
 BIN_DIR=/opt/web-ssh
@@ -87,6 +87,28 @@ WorkingDirectory=${BIN_DIR}
 ExecStart=${BIN_DIR}/webssh
 Restart=on-failure
 RestartSec=3
+
+# 防止公网反向代理被异常请求拖垮:与程序内并发上限形成双重边界。
+MemoryMax=512M
+CPUQuota=100%
+TasksMax=256
+LimitNOFILE=4096
+LimitNPROC=256
+
+# 该网关只需要出站网络和读取自身静态文件,不应获得额外系统权限。
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+
+# 程序自身的会话/请求上限(可在 systemd drop-in 中覆盖)。
+Environment=WEBSSH_MAX_SESSIONS=64
+Environment=WEBSSH_MAX_SFTP_SESSIONS=32
+Environment=WEBSSH_MAX_HTTP_REQUESTS=128
+Environment=WEBSSH_MAX_HTTP_CONNECTIONS=256
 
 [Install]
 WantedBy=multi-user.target

@@ -3,7 +3,6 @@ package sshx
 import (
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path"
 	"strings"
@@ -11,9 +10,8 @@ import (
 
 // 递归操作的安全上限:避免误删/误拷超大目录时把内存或 SSH 通道打满。
 const (
-	maxWalkDepth   = 64
-	maxCopyDepth   = 64
-	maxArchiveDeep = 64
+	maxWalkDepth = 64
+	maxCopyDepth = 64
 )
 
 // RecursiveRemove 删除文件或目录;目录递归删除。
@@ -131,11 +129,14 @@ func (s *SFTPSession) copyFile(src, dst string) error {
 	if err != nil {
 		return err
 	}
+	if !fi.Mode().IsRegular() || fi.Size() < 0 || fi.Size() > MaxDownloadBytes {
+		return ErrSizeLimit
+	}
 	out, err := s.client.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
+	if _, err := CopyLimited(out, in, MaxDownloadBytes); err != nil {
 		_ = out.Close()
 		return err
 	}

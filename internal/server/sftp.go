@@ -2,10 +2,11 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
+	"mime/multipart"
 	"net/http"
 	"path"
 	"path/filepath"
@@ -18,7 +19,15 @@ import (
 	"github.com/bitscr/web-ssh/internal/sshx"
 )
 
-const sftpEditMaxBytes = 1 << 20
+const (
+	sftpEditMaxBytes = sshx.MaxEditBytes
+	// Uploads are streamed directly to the remote host, but the gateway still
+	// needs a hard request-size ceiling so a public endpoint cannot be used as
+	// an unbounded byte pump.
+	maxUploadBytes         = sshx.MaxUploadBytes
+	maxDownloadBytes       = sshx.MaxDownloadBytes
+	defaultMaxSFTPSessions = 32
+)
 
 func validateEditableContent(data []byte) error {
 	if len(data) > sftpEditMaxBytes {
@@ -53,9 +62,10 @@ func bytesIndexByte(data []byte, target byte) int {
 	return -1
 }
 
-// sftpIdleTimeout SFTP 会话空闲回收阈值。浏览器关页面/切标签不会通知服务端,
+// 浏览器退出时的释放请求可能丢失，长时间轮询也不能绕过总寿命。
 // 没有这条兜底,每开一次文件面板就泄漏一条 SSH 连接和一块注册表内存。
 const sftpIdleTimeout = 30 * time.Minute
+const sftpMaxLifetime = 3 * time.Hour
 
 // FileRegistry 管理 SFTP 文件浏览器会话。每个连接一个,按 token 索引。
 type FileRegistry struct {
@@ -65,18 +75,33 @@ type FileRegistry struct {
 	done         chan struct{}
 	wg           sync.WaitGroup
 	shutdownOnce sync.Once
+	slots        chan struct{}
 }
 
 func NewFileRegistry() *FileRegistry {
-	return newFileRegistry(sftpIdleTimeout)
+	return newFileRegistryWithLimit(sftpIdleTimeout, defaultMaxSFTPSessions)
+}
+
+// NewFileRegistryWithLimit creates an SFTP registry with an explicit hard
+// session ceiling. A non-positive limit uses the safe default.
+func NewFileRegistryWithLimit(maxSessions int) *FileRegistry {
+	return newFileRegistryWithLimit(sftpIdleTimeout, maxSessions)
 }
 
 // newFileRegistry 允许注入空闲阈值,便于测试与后续调参。
 func newFileRegistry(idle time.Duration) *FileRegistry {
+	return newFileRegistryWithLimit(idle, defaultMaxSFTPSessions)
+}
+
+func newFileRegistryWithLimit(idle time.Duration, maxSessions int) *FileRegistry {
+	if maxSessions <= 0 {
+		maxSessions = defaultMaxSFTPSessions
+	}
 	fr := &FileRegistry{
 		m:           make(map[string]*sshx.SFTPSession),
 		idleTimeout: idle,
 		done:        make(chan struct{}),
+		slots:       make(chan struct{}, maxSessions),
 	}
 	fr.wg.Add(1)
 	go fr.reaper()
@@ -116,18 +141,23 @@ func (fr *FileRegistry) reaper() {
 	}
 }
 
-// reapIdle 回收空闲会话。先快照再关闭:Close 走网络,不能持锁做。
-func (fr *FileRegistry) reapIdle() {
-	now := time.Now()
+func (fr *FileRegistry) reapIdle() { fr.reapAt(time.Now()) }
+
+// reapAt takes a snapshot; network shutdown happens outside the registry lock.
+func (fr *FileRegistry) reapAt(now time.Time) {
 	fr.mu.RLock()
 	lastOps := make(map[string]time.Time, len(fr.m))
+	var expired []string
 	for t, s := range fr.m {
-		lastOps[t] = s.LastOp()
+		if now.Sub(s.Created()) >= sftpMaxLifetime {
+			expired = append(expired, t)
+		} else {
+			lastOps[t] = s.LastOp()
+		}
 	}
 	fr.mu.RUnlock()
-
-	for _, t := range staleTokens(lastOps, fr.idleTimeout, now) {
-		log.Printf("[sftp] closing idle session %s", shortToken(t))
+	for _, t := range append(expired, staleTokens(lastOps, fr.idleTimeout, now)...) {
+		log.Printf("[sftp] closing idle/expired session %s", shortToken(t))
 		fr.Remove(t)
 	}
 }
@@ -141,14 +171,39 @@ func shortToken(t string) string {
 }
 
 func (fr *FileRegistry) Create(spec sshx.ConnSpec) (*sshx.SFTPSession, string, error) {
+	select {
+	case <-fr.done:
+		return nil, "", ErrRegistryClosed
+	default:
+	}
+	select {
+	case fr.slots <- struct{}{}:
+		// Reserve before the SSH/SFTP handshake to bound both memory and
+		// outbound connection attempts.
+	default:
+		return nil, "", ErrSessionLimit
+	}
 	s, err := sshx.NewSFTP(spec)
 	if err != nil {
+		<-fr.slots
 		return nil, "", err
 	}
 	fr.mu.Lock()
-	fr.m[s.Token] = s
-	fr.mu.Unlock()
-	return s, s.Token, nil
+	select {
+	case <-fr.done:
+		fr.mu.Unlock()
+		_ = s.Close()
+		<-fr.slots
+		return nil, "", ErrRegistryClosed
+	default:
+		fr.m[s.Token] = s
+		fr.mu.Unlock()
+		go func() {
+			s.Wait()
+			fr.Remove(s.Token)
+		}()
+		return s, s.Token, nil
+	}
 }
 
 func (fr *FileRegistry) Get(token string) (*sshx.SFTPSession, bool) {
@@ -167,6 +222,7 @@ func (fr *FileRegistry) Remove(token string) {
 	fr.mu.Unlock()
 	if ok {
 		s.Close()
+		<-fr.slots
 	}
 }
 
@@ -179,6 +235,7 @@ func (fr *FileRegistry) Shutdown() {
 		for t, s := range fr.m {
 			delete(fr.m, t)
 			s.Close()
+			<-fr.slots
 		}
 		fr.mu.Unlock()
 	})
@@ -235,11 +292,27 @@ func (api *FileAPI) Routes(mux *http.ServeMux) {
 }
 
 // withSftp 从 query/form 取 token 并解析会话。
-func (api *FileAPI) withSftp(r *http.Request) (*sshx.SFTPSession, error) {
-	token := r.URL.Query().Get("token")
-	if token == "" {
-		token = r.FormValue("token")
+func tokenFromRequest(r *http.Request) string {
+	if token := r.URL.Query().Get("token"); token != "" {
+		return token
 	}
+	// Only parse urlencoded forms here. FormValue would implicitly parse a
+	// multipart upload before Upload applies its body limit and can allocate or
+	// spill the whole request before the handler reaches the hard cap.
+	contentType := strings.ToLower(strings.TrimSpace(strings.SplitN(r.Header.Get("Content-Type"), ";", 2)[0]))
+	if contentType != "application/x-www-form-urlencoded" {
+		return ""
+	}
+	r.Body = http.MaxBytesReader(nil, r.Body, 4096)
+	if err := r.ParseForm(); err != nil {
+		return ""
+	}
+	return r.PostForm.Get("token")
+}
+
+// withSftp 从 query/form 取 token 并解析会话。
+func (api *FileAPI) withSftp(r *http.Request) (*sshx.SFTPSession, error) {
+	token := tokenFromRequest(r)
 	if token == "" {
 		return nil, errors.New("missing token")
 	}
@@ -256,8 +329,7 @@ func (api *FileAPI) withSftp(r *http.Request) (*sshx.SFTPSession, error) {
 func (api *FileAPI) Connect(w http.ResponseWriter, r *http.Request) {
 	var spec sshx.ConnSpec
 	// 前端把上次的 spec + 凭据 POST 过来;密码/私钥仍在请求体
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&spec); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体无效: " + err.Error()})
+	if !decodeRequest(w, r, 1<<20, &spec) {
 		return
 	}
 	if !validConnSpec(spec) {
@@ -266,15 +338,16 @@ func (api *FileAPI) Connect(w http.ResponseWriter, r *http.Request) {
 	}
 	s, token, err := api.reg.Create(spec)
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "SFTP 连接失败: " + err.Error()})
+		writeJSON(w, sessionErrorStatus(err, http.StatusBadGateway), sessionErrorBody("SFTP 连接失败: ", err))
 		return
 	}
 	log.Printf("[sftp] connected %s host=%s user=%s", token[:8], spec.Host, spec.User)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"token": token,
-		"cwd":   s.Spec.Host, // 占位,真实 cwd 从 list 拿
-		"host":  spec.Host,
-		"user":  spec.User,
+		"token":       token,
+		"cwd":         s.Spec.Host, // 占位,真实 cwd 从 list 拿
+		"host":        spec.Host,
+		"user":        spec.User,
+		"fingerprint": s.Fingerprint,
 	})
 }
 
@@ -327,6 +400,10 @@ func (api *FileAPI) Download(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "不能下载目录"})
 		return
 	}
+	if info.Size < 0 || info.Size > maxDownloadBytes {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "下载文件超过 1 GiB 限制"})
+		return
+	}
 	f, err := s.Open(remote)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
@@ -339,45 +416,102 @@ func (api *FileAPI) Download(w http.ResponseWriter, r *http.Request) {
 	// 不设 Content-Length:让 Go 自动用 chunked 传输。
 	// 硬编码长度 + 流式拷贝若中途出错,实际字节数对不上,
 	// Go 会 RST 连接,反代(Cloudflare/nginx)看到的就是 520/502。
-	n, copyErr := io.Copy(w, f)
+	n, copyErr := sshx.CopyLimited(w, f, maxDownloadBytes)
 	if copyErr != nil {
 		log.Printf("[sftp] download error host=%s path=%s wrote=%d err=%v", s.Spec.Host, remote, n, copyErr)
-		return
+		// 不能在已发送的字节后追加 JSON 或用正常 EOF 伪装成功。
+		panic(http.ErrAbortHandler)
 	}
 	log.Printf("[sftp] download ok host=%s path=%s bytes=%d", s.Spec.Host, remote, n)
 }
 
 // ---- 上传 ----
 
-func (api *FileAPI) Upload(w http.ResponseWriter, r *http.Request) {
-	s, err := api.withSftp(r)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	err = r.ParseMultipartForm(32 << 20) // 32MB
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "解析上传失败: " + err.Error()})
-		return
-	}
-	dir := r.FormValue("dir")
-	if dir == "" {
-		dir = r.FormValue("path")
-	}
-	file, header, err := r.FormFile("file")
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "缺少文件: " + err.Error()})
-		return
-	}
-	defer file.Close()
+// uploadReader verifies the final multipart boundary before StreamUpload commits
+// its temporary file. An extra part or truncated body must not replace the target.
+type uploadReader struct {
+	part *multipart.Part
+	form *multipart.Reader
+	done bool
+}
 
-	// 聚合成远程路径
-	target := strings.TrimSuffix(dir, "/") + "/" + safeFilename(header.Filename)
-	if _, err := s.StreamUpload(target, file); err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "上传失败: " + err.Error()})
+func (r *uploadReader) Read(p []byte) (int, error) {
+	if r.done {
+		return 0, io.EOF
+	}
+	n, err := r.part.Read(p)
+	if err == io.EOF {
+		r.done = true
+		_, err = r.form.NextPart()
+		if err == nil {
+			err = errors.New("上传只允许一个文件且必须置于最后")
+		}
+	}
+	return n, err
+}
+
+func (api *FileAPI) Upload(w http.ResponseWriter, r *http.Request) {
+	const bodyLimit = maxUploadBytes + (1 << 20)
+	if r.ContentLength > bodyLimit {
+		writeBodyError(w, sshx.ErrSizeLimit)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"ok": "true"})
+	r.Body = http.MaxBytesReader(w, r.Body, bodyLimit)
+	form, err := r.MultipartReader()
+	if err != nil {
+		writeBodyError(w, err)
+		return
+	}
+	token := r.URL.Query().Get("token")
+	dir := r.URL.Query().Get("dir")
+	// 元数据先于文件；不使用 ParseMultipartForm，避免为每个请求缓存整份文件。
+	for i := 0; i < 3; i++ {
+		part, err := form.NextPart()
+		if err != nil {
+			writeBodyError(w, err)
+			return
+		}
+		name := part.FormName()
+		if name == "file" && part.FileName() != "" {
+			s, ok := api.reg.Get(token)
+			if !ok || dir == "" {
+				writeBodyError(w, errors.New("请先提供有效的会话令牌和目录"))
+				return
+			}
+			s.Touch()
+			target := path.Join(dir, safeFilename(part.FileName()))
+			if _, err := s.StreamUpload(target, &uploadReader{part: part, form: form}); err != nil {
+				var tooLarge *http.MaxBytesError
+				if errors.As(err, &tooLarge) || errors.Is(err, sshx.ErrSizeLimit) {
+					writeBodyError(w, err)
+					return
+				}
+				writeJSON(w, http.StatusBadGateway, map[string]string{"error": "上传失败: " + err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]string{"ok": "true"})
+			return
+		}
+		value, err := io.ReadAll(io.LimitReader(part, 4097))
+		if err != nil {
+			writeBodyError(w, err)
+			return
+		}
+		if len(value) > 4096 {
+			writeBodyError(w, sshx.ErrSizeLimit)
+			return
+		}
+		switch name {
+		case "dir", "path":
+			dir = string(value)
+		case "token":
+			token = string(value)
+		default:
+			writeBodyError(w, fmt.Errorf("未知上传字段 %q", name))
+			return
+		}
+	}
+	writeBodyError(w, errors.New("缺少文件"))
 }
 
 // ---- 删除 / 重命名 / 建目录 ----
@@ -391,8 +525,7 @@ func (api *FileAPI) Delete(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Path string `json:"path"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体无效: " + err.Error()})
+	if !decodeRequest(w, r, 1<<20, &req) {
 		return
 	}
 	// 递归删除:前端删除按钮对文件与目录语义一致,目录不能因为非空而失败。
@@ -414,8 +547,7 @@ func (api *FileAPI) Rename(w http.ResponseWriter, r *http.Request) {
 		Old string `json:"old"`
 		New string `json:"new"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体无效: " + err.Error()})
+	if !decodeRequest(w, r, 1<<20, &req) {
 		return
 	}
 	if req.Old == "" || req.New == "" {
@@ -438,8 +570,7 @@ func (api *FileAPI) Mkdir(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Path string `json:"path"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体无效: " + err.Error()})
+	if !decodeRequest(w, r, 1<<20, &req) {
 		return
 	}
 	if err := s.Mkdir(req.Path); err != nil {
@@ -492,8 +623,7 @@ func (api *FileAPI) Chmod(w http.ResponseWriter, r *http.Request) {
 		Path string `json:"path"`
 		Mode string `json:"mode"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体无效: " + err.Error()})
+	if !decodeRequest(w, r, 1<<20, &req) {
 		return
 	}
 	if req.Path == "" {
@@ -523,8 +653,7 @@ func (api *FileAPI) Chown(w http.ResponseWriter, r *http.Request) {
 		Owner string `json:"owner"`
 		Group string `json:"group"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体无效: " + err.Error()})
+	if !decodeRequest(w, r, 1<<20, &req) {
 		return
 	}
 	if req.Path == "" {
@@ -576,6 +705,10 @@ func (api *FileAPI) ReadEdit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	data, err := s.ReadFile(path)
+	if errors.Is(err, sshx.ErrSizeLimit) {
+		writeBodyError(w, err)
+		return
+	}
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "读取文件失败: " + err.Error()})
 		return
@@ -598,9 +731,7 @@ func (api *FileAPI) SaveEdit(w http.ResponseWriter, r *http.Request) {
 		Path    string `json:"path"`
 		Content string `json:"content"`
 	}
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, sftpEditMaxBytes+64<<10))
-	if err := decoder.Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体无效或超过大小限制: " + err.Error()})
+	if !decodeRequest(w, r, sftpEditMaxBytes+(64<<10), &req) {
 		return
 	}
 	if req.Path == "" {
@@ -665,8 +796,7 @@ func (api *FileAPI) runTransfer(w http.ResponseWriter, r *http.Request, action s
 		return
 	}
 	var req transferReq
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体无效: " + err.Error()})
+	if !decodeRequest(w, r, 1<<20, &req) {
 		return
 	}
 	if err := validateTransferReq(req.Sources, req.Dst); err != nil {
@@ -712,8 +842,7 @@ func (api *FileAPI) Mkfile(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Path string `json:"path"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体无效: " + err.Error()})
+	if !decodeRequest(w, r, 1<<20, &req) {
 		return
 	}
 	if req.Path == "" {
@@ -745,6 +874,10 @@ func (api *FileAPI) Archive(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
+	if !info.IsDir && (info.Size < 0 || info.Size > maxDownloadBytes) {
+		writeBodyError(w, sshx.ErrSizeLimit)
+		return
+	}
 	base := safeFilename(info.Name)
 	if base == "download" {
 		base = "archive"
@@ -756,7 +889,7 @@ func (api *FileAPI) Archive(w http.ResponseWriter, r *http.Request) {
 	n, total, err := s.WriteZip(remote, w)
 	if err != nil {
 		log.Printf("[sftp] archive error host=%s path=%s files=%d bytes=%d err=%v", s.Spec.Host, remote, n, total, err)
-		return
+		panic(http.ErrAbortHandler)
 	}
 	log.Printf("[sftp] archive ok host=%s path=%s files=%d bytes=%d", s.Spec.Host, remote, n, total)
 }
@@ -867,7 +1000,7 @@ func itoa(n int) string {
 // safeFilename 去掉路径分隔符,防止文件名注入。
 func safeFilename(name string) string {
 	name = filepath.Base(strings.TrimSpace(name))
-	if name == "." || name == "" {
+	if name == "." || name == ".." || name == "" || strings.ContainsAny(name, "/\\\r\n\x00\"") {
 		return "download"
 	}
 	return name

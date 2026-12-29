@@ -849,3 +849,54 @@ select option { background: var(--panel); color: var(--text); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; scroll-behavior: auto !important; }
 }
+
+/* AI collaboration: isolate command review from the terminal and the file pane. */
+.workbench-app .topbar #btn-ai.ai-live { color: var(--accent); background: var(--accent-soft); }
+.ai-pending { font-size: 11px; color: var(--warn); white-space: nowrap; }
+#ai-dialog, #ai-manager, .ai-guest main {
+  width: min(560px, 94vw); padding: clamp(18px, 4vw, 28px);
+  color: var(--text); background: var(--panel); border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg); box-shadow: var(--shadow-lg); overflow-wrap: anywhere;
+}
+#ai-dialog, #ai-manager { max-height: 92dvh; overflow: auto; }
+#ai-dialog::backdrop, #ai-manager::backdrop { background: rgba(1,4,9,.65); backdrop-filter: blur(4px); }
+#ai-dialog header, #ai-manager header, .ai-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+#ai-dialog h2, #ai-manager h2 { font-size: 18px; margin: 0; }
+#ai-dialog p, #ai-manager p, .ai-guest p { color: var(--muted); font-size: 13px; line-height: 1.75; margin: 12px 0 18px; }
+#ai-dialog #ai-target, .ai-kicker { font: 600 13px/1.6 monospace; color: var(--accent); margin-bottom: 0; }
+#ai-dialog .btn { flex-shrink: 0; }
+#ai-dialog #ai-url, .ai-guest #command { min-width: 0; font: 13px/1.6 monospace; }
+#ai-dialog #ai-url { flex: 1; }
+#ai-dialog section, .ai-guest section { border-top: 1px solid var(--border); margin-top: 20px; padding-top: 18px; }
+#ai-dialog pre, .ai-guest pre {
+  border: 1px solid var(--border); border-radius: 7px; background: var(--bg); padding: 12px;
+  white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.75 monospace;
+  direction: ltr; unicode-bidi: isolate; font-variant-ligatures: none;
+}
+#ai-output, .ai-guest pre { max-height: 32vh; overflow: auto; }
+#ai-dialog #ai-review p, #ai-dialog #ai-error { color: var(--warn); }
+#ai-dialog #ai-access-hint.ai-full, #ai-dialog #ai-mode.ai-full, .workbench-app .topbar #btn-ai.ai-full { color: var(--warn); }
+#ai-dialog #ai-pair-code, .ai-guest #pair-code { letter-spacing: .15em; font: 600 18px/1.5 monospace; text-transform: uppercase; }
+#ai-dialog #ai-history { margin-top: 16px; color: var(--muted); font-size: 13px; }
+#ai-dialog #ai-history summary { cursor: pointer; }
+#ai-dialog #ai-recent { max-height: 25vh; overflow: auto; }
+#ai-dialog #ai-review .ai-row { justify-content: flex-end; }
+.ai-deadline, #ai-manager-note { font-size: 12px; color: var(--muted); }
+.ai-deadline { margin: 9px 0 0; }
+#ai-manager-list article { margin-top: 14px; padding: 15px; background: var(--bg); border-radius: 9px; border: 1px solid var(--border); }
+#ai-manager-list .ai-row { margin-top: 14px; }
+#ai-manager-list strong { color: var(--accent); }
+#ai-manager .btn { flex-shrink: 0; }
+@media (max-width: 540px) { .home-topbar .local-chip { display: none; } }
+body.ai-guest { background: var(--bg); height: auto; padding: clamp(16px, 7vh, 80px) 0; }
+.ai-guest main { margin: auto; width: min(650px, 94vw); }
+.ai-guest h1 { font-size: 24px; margin: 6px 0; }
+.ai-guest h2 { font-size: 15px; margin: 0; }
+.ai-guest code { color: var(--text); }
+.ai-guest #progress { color: var(--accent); }
+.ai-guest [hidden], #ai-dialog [hidden] { display: none; }
+@media (max-width: 1000px) {
+  .workbench-app .topbar { flex-wrap: wrap; gap: 6px; }
+  .workbench-app .topbar .btn { padding: 5px 8px; font-size: 12px; }
+  .workbench-app .topbar #status { display: none; }
+}

@@ -7,5 +7,5 @@ import "embed"
 //go:embed all:js
 //go:embed all:vendor
 //go:embed all:img
-//go:embed index.html
+//go:embed index.html ai.html
 var FS embed.FS

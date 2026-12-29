@@ -26,6 +26,23 @@ function run(src, extra) {
   return sandbox;
 }
 
+const fingerprint = 'SHA256:' + 'A'.repeat(43);
+const trustCode = slice('function hostIdentity(', 'function saveConnection(');
+const storageCode = 'var connRevision;\n' + slice('function storedConn(', 'function el(id)');
+function memoryStorage() {
+  const saved = new Map();
+  return {
+    getItem: k => saved.get(k) ?? null,
+    setItem: (k, v) => saved.set(k, String(v)),
+    removeItem: k => saved.delete(k)
+  };
+}
+function verifiedFtp(spec) {
+  const tab = { spec: { ...spec, fingerprint }, fingerprint };
+  return { activeTab: () => tab, terminalVerified: () => true, matchFingerprint: assert.equal,
+    resolveFingerprint: s => s.fingerprint, releaseSession() {} };
+}
+
 const PURES = '// ---------- 供测试切片的纯函数 ----------';
 const PURE_END = '// ---------- 启动 ----------';
 
@@ -229,8 +246,9 @@ test('本地文件落在列表或提示条只上传一次到当前目录，不�
   }
   const sb = run(slice('function openFileManager(spec, embedded) {', '// 把拖拽中的路径移动到') +
     slice('function ftpUploadFiles(files) {', '// 单文件上传,带进度条') + slice('function bindFtpDropzone(zone) {', 'function showFtpErr('), {
+    ...verifiedFtp({ host: 'test', user: 'test' }),
     state: { ftp: null }, el: id => nodes[id], esc: String, selectedFtpPaths: () => [], bindFtpMarquee() {},
-    fetch: async () => ({ ok: true, j: { token: 'sftp' } }), parseApiResponse: r => r, ftpList() {},
+    fetch: async () => ({ ok: true, j: { token: 'sftp', fingerprint } }), parseApiResponse: r => r, ftpList() {}, refreshMonitor() {},
     uploadOneFile: (file, dir) => uploads.push([file.name, dir]), showFtpErr: msg => errors.push(msg),
     ftpMoveTo: dir => moves.push(dir), showFtpContext: (x, y, blank) => menus.push(blank)
   });
@@ -239,7 +257,7 @@ test('本地文件落在列表或提示条只上传一次到当前目录，不�
     node.dispatchEvent(e);
     return e;
   }
-  sb.openFileManager({ host: 'test', user: 'test' }, true);
+  sb.openFileManager({ host: 'test', user: 'test', fingerprint }, true);
   const body = nodes['ftp-body'], hint = nodes['ftp-dropzone'];
   const files = [{ name: 'a.txt' }, { name: 'b.txt' }];
   drag(hint, 'drop', { files });
@@ -322,17 +340,19 @@ test('openFileManager 按 host 区分会话,activateTab 不再靠 !state.ftp 守
 
 test('重开文件弹窗复用 SFTP 会话并显示原目录，退出工作台才清理会话', () => {
   let mounted = true;
-  const ftp = { specKey: 'test@host:22', token: 'sftp', cwd: '/incoming' }, rendered = [];
+  const ftp = { token: 'sftp', cwd: '/incoming' }, rendered = [];
   const nodes = { 'ftp-screen': { remove() { mounted = false; } }, 'ftp-body': {}, 'ftp-dropzone': {} };
   const sb = run(slice('function openFileManager(spec, embedded) {', 'function ftpReady() {'), {
-    state: { ftp }, el: id => mounted && nodes[id], document: { createElement: () => ({}) },
+    ...verifiedFtp({ user: 'test', host: 'host' }),
+    state: { ftp }, el: id => mounted && nodes[id], esc: String, document: { createElement: () => ({}) },
     app: { appendChild() { mounted = true; } }, bindFtpDropzone() {}, renderFtp: () => rendered.push(sb.state.ftp.cwd),
     fetch: () => assert.fail('不应重新建立 SFTP 会话')
   });
+  ftp.specKey = sb.ftpSpecKey({ user: 'test', host: 'host', port: 22, fingerprint });
   sb.closeFtp(true);
   assert.equal(mounted, false);
   assert.strictEqual(sb.state.ftp, ftp);
-  sb.openFileManager({ user: 'test', host: 'host' }, false);
+  sb.openFileManager({ user: 'test', host: 'host', fingerprint }, false);
   assert.equal(mounted, true);
   assert.deepStrictEqual(rendered, ['/incoming']);
   sb.closeFtp();
@@ -357,8 +377,10 @@ test('断线后回车在原终端重连：保留输出、失败可重试、输�
     write(data) { this.output += data; }
   }
   const nodes = { 'term-hosts': { appendChild() {} }, 'wb-tabbar': { querySelectorAll: () => [] } };
-  const sb = run(slice('var tabSeq = 0;', '// ---------- 终端剪贴板 ----------') +
+  const sb = run(trustCode + storageCode + slice('var tabSeq = 0;', '// ---------- 终端剪贴板 ----------') +
     slice('function renderTabStatus(tab) {', 'function setStatus('), {
+    LS_KEY: 'webssh.conns.v1', LS_HOST_PREFIX: 'webssh.hostkey.', localStorage: memoryStorage(),
+    closeFtp() {}, stopMonitor() {},
     state: { tabs: [] }, el: id => nodes[id], document: { createElement: () => new EventTarget() },
     window: { innerWidth: 600 }, esc: String, attachClipboardHandlers() {}, refreshMonitor() {},
     refitActiveTerminal: () => sb.activeTab().fitHandler(), setStatus: msg => { label = msg; },
@@ -367,10 +389,11 @@ test('断线后回车在原终端重连：保留输出、失败可重试、输�
     parseApiResponse: r => r, fetch: async (url, opts) => {
       assert.equal(url, '/api/session');
       requests.push(JSON.parse(opts.body));
-      return requests.length === 2 ? { ok: false, j: { error: 'offline' } } : { ok: true, j: { token: 't' + requests.length } };
+      return requests.length === 2 ? { ok: false, j: { error: 'offline' } } : { ok: true, j: { token: 't' + requests.length, fingerprint } };
     }
   });
-  const spec = { host: 'host.test', user: 'test', password: '' };
+  sb.localStorage.setItem(sb.LS_HOST_PREFIX + sb.hostIdentity({ host: 'host.test' }), fingerprint);
+  const spec = { fingerprint, host: 'host.test', user: 'test', password: '' };
   const tab = sb.addTab(spec), term = tab.term;
   await tick();
   const first = sockets[0];
@@ -525,6 +548,7 @@ function createSandbox() {
     ftpApi: (method, url, body) => { calls.push({ method, url, body }); return Promise.resolve({}); }
   };
   const src = [
+    slice('function handleFtpResult(', 'function closeFtp('),
     slice('function ftpStartCreate(kind) {', 'function ftpMkfile() {'),
     slice('function ftpMkfile() {', 'function ftpList(dir) {')
   ].join('\n');
@@ -736,6 +760,7 @@ function pickerSandbox(conns, tabs) {
         return node;
       }
     },
+    syncConns() {},
     specFromConn: (c) => ({ host: c.host, port: c.port, user: c.user }),
     activateTab: (id) => calls.push({ activate: id }),
     addTab: (spec) => calls.push({ add: spec.host, user: spec.user }),
@@ -824,7 +849,8 @@ function searchSandbox() {
     encodeURIComponent,
     ftpList: () => calls.push('ftpList')
   };
-  const src = slice('function ftpRunSearch() {', 'function toggleFtpSelect(');
+  const src = slice('function handleFtpResult(', 'function closeFtp(') +
+    slice('function ftpRunSearch() {', 'function toggleFtpSelect(');
   const sb = run(src, sandbox);
   return { sb, calls, ftpRef };
 }
@@ -1094,39 +1120,49 @@ test('行号槽保留换行且与文本框并排,字号行高一致', () => {
   assert.strictEqual(lineOf(font[1]), lineOf(contentFont[1]), '行号与正文的行高必须一致');
 });
 
-test('快速连接允许空密码并按空字符串保存', async () => {
-  const fields = {
-    'h-name': { value: '' }, 'h-host': { value: 'vps.example' }, 'h-user': { value: 'root' },
-    'h-port': { value: '22' }, 'h-auth': { value: 'password' }, 'h-pass': { value: '' },
-    'h-key': { value: '' }, 'h-passphrase': { value: '' }, 'h-cmd': { value: '' },
-    'h-savepass': { checked: true }, 'home-err': { style: {} }, 'conn-list': null
-  };
-  const saved = {};
-  const rec = {};
-  const sb = run(slice('function quickConnect() {', 'function openEditor(id) {'), {
-    el: (id) => fields[id],
-    showErr: (box, message) => { box.message = message; box.style.display = 'block'; },
-    state: { conns: [] }, uid: () => 'c-empty',
-    savePassToLS: (id, pass) => { saved[id] = pass; }, clearSavedPass: (id) => { delete saved[id]; },
-    persistConns: () => { rec.persisted = true; },
-    parseApiResponse: (response) => Promise.resolve(response),
-    fetch: (url, options) => { rec.url = url; rec.spec = JSON.parse(options.body); return Promise.resolve({ ok: true, j: {} }); },
-    location: { protocol: 'http:', origin: 'http://localhost', pathname: '/' },
-    window: { open: (url) => { rec.windowUrl = url; return {}; } }, alert: () => {}
+for (const authType of ['password', 'key']) {
+  test('快速连接复用首次会话，已保存空密码与临时私钥不进入新标签 URL: ' + authType, async () => {
+    const fields = { 'home-err': { style: {} }, 'h-savepass': { checked: authType === 'password' } };
+    for (const [id, value] of Object.entries({ name: '', host: 'vps.example', user: 'root', port: '22',
+      auth: authType, pass: '', key: 'sample-pem', passphrase: 'sample-phrase', cmd: '' })) fields['h-' + id] = { value };
+    const requests = [];
+    let opened;
+    const sb = run(storageCode + slice('function hostIdentity(', 'function openEditor(id) {'), {
+      LS_KEY: 'webssh.conns.v1', LS_HOST_PREFIX: 'webssh.hostkey.', LS_PASS_PREFIX: 'webssh.pass.',
+      localStorage: memoryStorage(), sessionPwdMap: {}, state: { conns: [] }, uid: () => 'c1',
+      el: id => fields[id], showErr: (_, msg) => assert.fail(msg), confirm: () => true,
+      parseApiResponse: r => r, fetch: async (url, opts) => {
+        assert.equal(url, '/api/session');
+        requests.push(JSON.parse(opts.body));
+        return requests.length === 1 ? { ok: false, status: 428, j: { fingerprint } } :
+          { ok: true, j: { token: 'already-connected', fingerprint } };
+      },
+      openTerminal: (spec, conn, sess) => { opened = { spec, conn, sess }; },
+      window: { open: () => assert.fail('不应为已建立的会话再次开窗拨号') }
+    });
+    sb.quickConnect();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(requests.length, 2);
+    assert.deepEqual(requests[0], { host: 'vps.example', port: 22, user: 'root', authType: 'password' });
+    assert.equal(requests[1].fingerprint, fingerprint);
+    assert.equal(opened.sess.token, 'already-connected');
+    if (authType === 'password') {
+      assert.equal(requests[1].password, '');
+      assert.equal(sb.localStorage.getItem('webssh.pass.c1'), '');
+      assert.equal(sb.state.conns[0].hasPass, true);
+    } else {
+      assert.equal(opened.spec.privateKey, fields['h-key'].value);
+      assert.equal(sb.getSessionKey('c1').privateKey, fields['h-key'].value);
+      assert.doesNotMatch(sb.localStorage.getItem(sb.LS_KEY), /sample-|privateKey|passphrase|keyName/);
+      assert.equal(sb.state.conns[0].privateKey, undefined);
+      assert.equal(sb.state.conns[0].passphrase, undefined);
+    }
   });
-
-  sb.quickConnect();
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(rec.spec.password, '');
-  assert.equal(sb.state.conns[0].hasPass, true);
-  assert.equal(Object.prototype.hasOwnProperty.call(saved, 'c-empty'), true);
-  assert.equal(saved['c-empty'], '');
-  assert.ok(rec.windowUrl.includes('#conn='));
-});
+}
 
 test('已保存的空密码连接可继续打开终端', () => {
   let opened;
-  const sb = run(slice('function connect(id) {', 'function openTerminal(spec, conn) {'), {
+  const sb = run(slice('function specFromConn(conn) {', 'function openConnNewTab(') + slice('function connect(id) {', 'function openTerminal(spec, conn) {'), {
     state: { conns: [{ id: 'c-empty', name: 'VPS', host: 'vps.example', user: 'root', port: 22, authType: 'password', savePass: true, hasPass: true }] },
     LS_PASS_PREFIX: 'webssh.pass.',
     localStorage: { getItem: () => '' }, getSavedPass: () => '',

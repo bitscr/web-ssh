@@ -5,26 +5,26 @@
   // ---------- 存储 ----------
   // 必须在初始化 state 前赋值，否则 loadConns() 首次执行时 LS_KEY 为 undefined。
   //
-  // 凭据存储模型(全部只存在浏览器 localStorage,不上服务端):
-  //   webssh.conns.v1   连接列表。密码认证时不含密码;私钥认证时含 privateKey/passphrase。
+  // 凭据存储模型(全部只存在浏览器本地,不上服务端):
+  //   webssh.conns.v1   连接列表。只有明确勾选“保存凭据”时才持久化密码/私钥。
   //   webssh.pass.<id>  密码认证的密码,单独键存,受"记住密码"开关控制。
   //   webssh.cmds.v1    命令板,按 SSH 目标的 user@host:port 分组,与网关部署机器无关。
-  // 注意:私钥/私钥口令不做单独键,直接随 conns 持久化,所以"导出"能带出完整信息;
-  // 也意味着任何能打开本浏览器开发者工具的人都能看到私钥明文。这是有意的取舍。
-  var LS_KEY = 'webssh.conns.v1';
+  // 未勾选保存的私钥/口令只放在当前页面内存(sessionKeyMap),不会写入 localStorage。
+  var LS_KEY='webssh.conns.v1';
   var LS_PASS_PREFIX = 'webssh.pass.';
-  var LS_PASS_SAVE = 'webssh.savePass';
+  var LS_HOST_PREFIX = 'webssh.hostkey.';
+  var connRevision;
 
   // ---------- 状态 ----------
   var state = {
     view: 'home',          // home | term
-    conns: loadConns(),    // [{id,name,host,port,user,authType,hasPass,savePass,keyName,privateKey,passphrase,command}]
+    conns: loadConns(),    // [{id,name,host,port,user,authType,hasPass,savePass,fingerprint,command}]
     active: null,          // 当前工作台标签的 {spec, token, fingerprint}
     term: null,
     ws: null,
     fit: null,
     tabs: [],              // {id,name,spec,conn,sess,term,fit,ws,search,monitorTimer}
-    ftp: null              // {token, cwd, entries, selected:Set(p), clip:{mode:'copy'|'cut', paths:[]}, dragDepth}
+    ftp: null              // 每次连接独立的对象，连接中 token 为空，换目标时整个失效
   };
 
   function parseApiResponse(res) {
@@ -36,19 +36,72 @@
         var detail = text.trim().replace(/\s+/g, ' ').slice(0, 160);
         throw new Error('服务器响应异常（HTTP ' + res.status + '）' + (detail ? '：' + detail : ''));
       }
-      return { ok: res.ok, j: j };
+      return { ok: res.ok, status: res.status, j: j };
     });
+  }
+
+  // 连接记录、备份和历史数据迁移共用白名单。密码只允许写入独立键。
+  function storedConn(c) {
+    var item = {};
+    ['id', 'name', 'host', 'port', 'user', 'authType', 'command', 'fingerprint', 'hasPass', 'savePass'].forEach(function (k) {
+      if (Object.prototype.hasOwnProperty.call(c, k)) item[k] = c[k];
+    });
+    if (item.authType === 'key' && item.savePass === true && typeof c.privateKey === 'string' && c.privateKey) {
+      item.privateKey = c.privateKey;
+      item.passphrase = typeof c.passphrase === 'string' ? c.passphrase : '';
+      if (typeof c.keyName === 'string') item.keyName = c.keyName;
+    }
+    return item;
+  }
+
+  function readConns(raw) {
+    if (raw === undefined) raw = localStorage.getItem(LS_KEY);
+    var list = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(list)) throw new Error('本地连接数据损坏，请检查备份');
+    return list.filter(function (c) { return c && typeof c === 'object'; }).map(storedConn);
   }
 
   function loadConns() {
     try {
       var raw = localStorage.getItem(LS_KEY);
-      return raw ? JSON.parse(raw) : [];
+      var list = readConns(raw);
+      var clean = JSON.stringify(list);
+      if (raw && raw !== clean && raw === localStorage.getItem(LS_KEY)) {
+        localStorage.setItem(LS_KEY, clean);
+        raw = clean;
+      }
+      connRevision = raw;
+      list.forEach(function (c) {
+        if (c.authType !== 'password' || c.savePass !== true) clearSavedPass(c.id);
+      });
+      return list;
     } catch (e) { return []; }
   }
-  function persistConns() {
-    localStorage.setItem(LS_KEY, JSON.stringify(state.conns));
+
+  // 异步拨号、文件读取、用户确认后都重新读取，不能用旧窗口的快照回写整张表。
+  function syncConns() {
+    var raw = localStorage.getItem(LS_KEY);
+    state.conns = readConns(raw);
+    connRevision = raw;
   }
+  function persistConns() {
+    var updated = JSON.stringify(state.conns.map(storedConn));
+    if (localStorage.getItem(LS_KEY) !== connRevision) {
+      syncConns();
+      throw new Error('连接已在其他窗口变更，请重试');
+    }
+    localStorage.setItem(LS_KEY, updated);
+    connRevision = updated;
+  }
+
+  // 临时凭据只存在当前页面的 JS 内存。页面关闭后即丢失,下次需要重新输入。
+  var sessionKeyMap = Object.create(null);
+  function saveSessionKey(id, privateKey, passphrase) {
+    sessionKeyMap[id] = { privateKey: privateKey, passphrase: passphrase || '' };
+  }
+  function getSessionKey(id) { return sessionKeyMap[id] || null; }
+  function clearSessionKey(id) { delete sessionKeyMap[id]; }
+
   function savePassToLS(id, pass) {
     // 单独键存密码,配套 savePass 开关;关闭时清除
     localStorage.setItem(LS_PASS_PREFIX + id, pass);
@@ -72,6 +125,8 @@
   }
   function fmtSize(n) {
     if (n == null) return '-';
+    n = Number(n);
+    if (!Number.isFinite(n)) return '-';
     if (n < 1024) return n + ' B';
     var units = ['KB', 'MB', 'GB', 'TB'];
     var i = -1;
@@ -113,6 +168,10 @@
   // ---------- 渲染 ----------
   var app = el('app');
   window.addEventListener('resize', refitActiveTerminal);
+  window.addEventListener('online', function () {
+    state.tabs.forEach(function (tab) { if (tab.ai && tab.ai.link) aiAction(tab, 'status'); });
+    if (el('ai-manager') && el('ai-manager').open) el('ai-manager-refresh').click();
+  });
   document.addEventListener('keydown', function (e) {
     if (state.view === 'home' && e.key === '/' && !e.target.closest('input, textarea, select')) {
       e.preventDefault();
@@ -121,6 +180,7 @@
   });
 
   function renderHome() {
+    state.conns = loadConns();
     state.view = 'home';
     closeAllTabs();
     closeFtp();
@@ -138,7 +198,7 @@
         '<div class="rail-bottom"><div class="local-indicator"><span></span> LOCAL WORKSPACE</div><p>数据留在你的浏览器。<br>连接世界,不必交出控制权。</p></div>' +
       '</aside>' +
       '<div class="home-content">' +
-        '<header class="topbar home-topbar"><span class="breadcrumb">工作区 <span>/</span> <strong>连接管理</strong></span><span class="spacer"></span><span class="local-chip">' + uiIcon('shield') + ' 本地存储</span></header>' +
+        '<header class="topbar home-topbar"><span class="breadcrumb">工作区 <span>/</span> <strong>连接管理</strong></span><span class="spacer"></span><button class="btn sm" id="nav-ai">' + uiIcon('link') + ' AI 授权管理</button><span class="local-chip">' + uiIcon('shield') + ' 本地存储</span></header>' +
         '<main class="home-body">' +
           '<div class="page-heading"><div><div class="eyebrow">YOUR INFRASTRUCTURE, SIMPLIFIED</div><h1>连接管理<span class="heading-dot">.</span></h1><p>所有服务器,一个安静而高效的工作区。</p></div>' +
             '<button class="btn primary" id="btn-new">' + uiIcon('plus') + ' 新建连接</button></div>' +
@@ -156,6 +216,7 @@
       '</div></div>';
 
     el('btn-new').addEventListener('click', openEditor);
+    el('nav-ai').addEventListener('click', openAIManager);
     el('btn-import').addEventListener('click', importLocalData);
     el('btn-export').addEventListener('click', exportLocalData);
     el('nav-quick').addEventListener('click', function () { el('h-host').focus(); });
@@ -203,9 +264,9 @@
       '<div class="field" id="h-password-field"><label for="h-pass">密码</label><input type="password" id="h-pass" autocomplete="new-password" placeholder="输入 SSH 密码"></div>' +
       '<div id="h-keywrap" class="field" style="display:none"><label for="h-key">SSH 私钥</label><input type="file" id="h-keyfile" aria-label="选择私钥文件" accept=".pem,.key,.ppk,.id_rsa,.id_ed25519"><textarea id="h-key" rows="5" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea><div class="field key-passphrase"><label for="h-passphrase">私钥口令 <span class="optional">可选</span></label><input type="password" id="h-passphrase" autocomplete="new-password"></div></div>' +
       '<details class="connection-options"><summary>连接选项 <span>可选</span></summary><div class="field"><label for="h-cmd">连接后执行的命令</label><input type="text" id="h-cmd" placeholder="cd /var/www && ls" autocomplete="off"></div></details>' +
-      '<label class="checkline"><input type="checkbox" id="h-savepass" checked> 记住凭据 <span>仅保存在本浏览器</span></label>' +
+      '<label class="checkline"><input type="checkbox" id="h-savepass" checked> 保存凭据 <span>密码/私钥仅在勾选后保存在本浏览器</span></label>' +
       '<div class="home-form-actions"><button class="btn primary btn-lg" id="h-connect">' + uiIcon('terminal') + '<span>连接服务器</span>' + uiIcon('arrow') + '</button></div>' +
-      '<div class="form-security">' + uiIcon('shield') + '<span>SSH 加密传输 · 连接成功后自动保存</span></div></div>';
+      '<div class="form-security">' + uiIcon('shield') + '<span>SSH 加密传输 · 凭据按上方开关保存</span></div></div>';
   }
 
   function bindHomeForm() {
@@ -230,6 +291,118 @@
   }
 
   // 主区快速连接:保存(成功连上后)→ 新标签页打开 → 表单文字保留
+  function hostIdentity(spec) {
+    return JSON.stringify([String(spec.host).trim().toLowerCase().replace(/\.$/, ''), Number(spec.port || 22)]);
+  }
+
+  function checkedFingerprint(value) {
+    // 32 字节的无填充标准 Base64：最后一位的低两位必须为零。
+    if (typeof value !== 'string' || value.length !== 50 || !/^SHA256:[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]$/.test(value)) {
+      throw new Error('主机指纹格式无效，必须是完整、规范的 SHA256 指纹');
+    }
+    return value;
+  }
+
+  function matchFingerprint(expected, value) {
+    checkedFingerprint(value);
+    if (expected && expected !== value) throw new Error('SSH 主机指纹冲突，已拒绝连接。请通过可信渠道核实主机密钥。');
+    return value;
+  }
+
+  function knownFingerprint(spec, records) {
+    var target = hostIdentity(spec);
+    var pin = localStorage.getItem(LS_HOST_PREFIX + target);
+    pin = pin === null ? '' : checkedFingerprint(pin);
+    (records || readConns()).forEach(function (c) {
+      if (hostIdentity(c) === target && c.fingerprint !== undefined && c.fingerprint !== '') {
+        pin = matchFingerprint(pin, c.fingerprint);
+      }
+    });
+    return pin;
+  }
+
+  function resolveFingerprint(spec, records) {
+    var pin = knownFingerprint(spec, records);
+    return spec.fingerprint === undefined || spec.fingerprint === '' ? pin : matchFingerprint(pin, spec.fingerprint);
+  }
+
+  function postSession(spec) {
+    return fetch('/api/session', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(spec)
+    }).then(parseApiResponse);
+  }
+
+  function releaseSession(kind, token) {
+    if (!token) return;
+    fetch('/api/' + kind + '/close', {
+      method: 'POST', keepalive: true, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: token })
+    }).catch(function () { /* 页面退出或网络中断时由网关超时回收 */ });
+  }
+
+  async function requestSession(spec, stillOpen) {
+    var pin = knownFingerprint(spec);
+    var supplied = spec.fingerprint;
+    if (supplied !== undefined && supplied !== '') matchFingerprint(pin, supplied);
+    if (!pin) {
+      // 未知主机只发送公开元数据。网关在密钥交换阶段主动中止，不做用户认证。
+      var challenge = await postSession({ host: spec.host, port: spec.port, user: spec.user, authType: 'password' });
+      if (challenge.ok) releaseSession('session', challenge.j.token);
+      if (!stillOpen()) return null;
+      if (challenge.status !== 428) throw new Error(challenge.j.error || '网关未返回待核对的主机指纹');
+      pin = matchFingerprint(supplied, challenge.j.fingerprint);
+      var current = knownFingerprint(spec);
+      if (current) matchFingerprint(current, pin);
+      else if (!confirm('首次连接 ' + spec.host + ':' + (spec.port || 22) + '\n\n' + pin +
+        '\n\n请通过服务器控制台等可信渠道核对完整指纹。仅在一致时确认并继续登录。')) {
+        throw new Error('已取消主机指纹确认，未发送登录凭据');
+      }
+    }
+    // 先固定再认证。跨窗口首次确认串行化；第二个窗口只能接受相同的指纹。
+    function remember() {
+      if (!stillOpen()) return;
+      matchFingerprint(knownFingerprint(spec), pin);
+      localStorage.setItem(LS_HOST_PREFIX + hostIdentity(spec), pin);
+    }
+    if (typeof navigator !== 'undefined' && navigator.locks) await navigator.locks.request('webssh.hostkey', remember);
+    else remember();
+    if (!stillOpen()) return null;
+    matchFingerprint(knownFingerprint(spec), pin);
+    spec.fingerprint = pin;
+    var r = await postSession(spec);
+    if (!r.ok || !r.j.token) throw new Error(r.j.error || '会话创建失败');
+    try {
+      if (!stillOpen()) { releaseSession('session', r.j.token); return null; }
+      matchFingerprint(pin, r.j.fingerprint);
+      matchFingerprint(knownFingerprint(spec), pin);
+      return r.j;
+    } catch (err) { releaseSession('session', r.j.token); throw err; }
+  }
+
+  function saveConnection(conn, spec, existing) {
+    syncConns();
+    var i = state.conns.findIndex(function (c) { return c.id === conn.id; });
+    if (JSON.stringify(state.conns[i]) !== JSON.stringify(existing || undefined)) {
+      throw new Error('连接已在其他窗口修改或删除，请重新打开编辑器');
+    }
+    conn.fingerprint = resolveFingerprint(spec, state.conns);
+    conn.hasPass = conn.authType === 'password';
+    if (conn.savePass && !conn.hasPass) {
+      conn.privateKey = spec.privateKey;
+      conn.passphrase = spec.passphrase || '';
+    }
+    if (i < 0) state.conns.push(conn); else state.conns[i] = conn;
+    persistConns();
+    clearSessionKey(conn.id);
+    delete sessionPwdMap[conn.id];
+    if (conn.hasPass && conn.savePass) savePassToLS(conn.id, spec.password);
+    else clearSavedPass(conn.id);
+    if (!conn.savePass) {
+      if (conn.hasPass) sessionPwdMap[conn.id] = spec.password;
+      else saveSessionKey(conn.id, spec.privateKey, spec.passphrase);
+    }
+  }
+
+  var quickPending = false;
   function quickConnect() {
     var errBox = el('home-err');
     errBox.style.display = 'none';
@@ -247,7 +420,7 @@
     if (!host) { showErr(errBox, '主机地址不能为空'); return; }
     if (authType === 'key' && !privateKey.trim()) { showErr(errBox, '私钥不能为空'); return; }
 
-    // 先建会话验证凭据(成功才保存)
+    // 先核对主机并验证凭据，登录成功后才保存连接。
     var spec = {
       name: name || host, host: host, port: port, user: user,
       authType: authType, command: command
@@ -258,54 +431,29 @@
       spec.password = password;
     }
 
-    fetch('/api/session', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(spec)
-    }).then(parseApiResponse)
-      .then(function (r) {
-        if (!r.ok) throw new Error(r.j.error || '连接失败');
-
-        // 保存连接到左侧列表
-        var conn = {
-          id: uid(), name: name || host, host: host, port: port, user: user,
-          authType: authType, command: command,
-          savePass: savePass
-        };
-        if (authType === 'password') {
-          conn.hasPass = true;
-          if (savePass) savePassToLS(conn.id, password);
-          if (!savePass) clearSavedPass(conn.id);
-        } else {
-          conn.hasPass = false;
-          conn.privateKey = privateKey; // 随 conns 落 localStorage,见顶部存储模型
-          conn.passphrase = passphrase;
-        }
-        state.conns.push(conn);
-        persistConns();
-
-        // 刷新左侧列表,表单文字保留
-        var list = el('conn-list');
-        if (list) { list.innerHTML = connListHtml(); bindConnList(); }
-
-        // 新标签页打开终端(带 spec,但凭据已含)
-        var proto = location.protocol === 'https:' ? 'wss' : 'ws';
-        var url = location.origin + location.pathname + '#conn=' + encodeURIComponent(JSON.stringify({
-          name: name || host, host: host, port: port, user: user, authType: authType,
-          password: password, privateKey: privateKey, passphrase: passphrase, command: command
-        }));
-        var w = window.open(url, '_blank');
-        if (!w) { alert('浏览器阻止了新窗口打开,请允许弹窗'); return; }
+    if (quickPending) return;
+    quickPending = true;
+    requestSession(spec, function () { return el('home-err') === errBox; })
+      .then(function (session) {
+        if (!session) return;
+        var conn = { id: uid(), name: name || host, host: host, port: port, user: user,
+          authType: authType, command: command, savePass: savePass };
+        try {
+          saveConnection(conn, spec);
+          // 直接附着已认证的会话；另开窗口将再次拨号，白占一个会话名额。
+          openTerminal(spec, conn, session);
+        } catch (err) { releaseSession('session', session.token); throw err; }
       })
-      .catch(function (err) {
-        showErr(errBox, '连接失败: ' + err.message);
-      });
+      .catch(function (err) { showErr(errBox, '连接失败: ' + err.message); })
+      .finally(function () { quickPending = false; });
   }
 
   function openEditor(id) {
+    syncConns();
     var existing = id ? state.conns.find(function (c) { return c.id === id; }) : null;
     var f = existing || { host: '', port: 22, user: 'root', authType: 'password', savePass: true, command: '' };
-    var savedPass = existing && existing.savePass ? getSavedPass(existing.id) : '';
+    if (existing && !existing.savePass) f = Object.assign({}, existing, getSessionKey(id));
+    var savedPass = existing && existing.savePass ? getSavedPass(id) : (sessionPwdMap[id] || '');
 
     var html =
       '<div class="screen open" id="editor-screen"><div class="card">' +
@@ -323,7 +471,7 @@
       '<option value="key"' + (f.authType === 'key' ? ' selected' : '') + '>私钥</option></select></div>' +
       '<div id="auth-pass" class="field"><label>密码</label>' +
       '<input type="password" id="f-pass" autocomplete="new-password" value="' + esc(savedPass) + '">' +
-      '<div class="hint">密码仅存于本浏览器 localStorage,点击连接时才会发送到本服务</div></div>' +
+      '<div class="hint">只有勾选保存凭据，密码或私钥才会存入本浏览器</div></div>' +
       '<div id="auth-key" class="field" style="display:' + (f.authType === 'key' ? '' : 'none') + '"><label>私钥(PEM/OPENSSH)</label>' +
       '<div class="hint">粘贴私钥内容,或选择本机私钥文件自动填入</div>' +
       '<input type="file" id="f-keyfile" accept=".pem,.key,.ppk,.id_rsa,.id_ed25519" style="margin-bottom:6px">' +
@@ -394,40 +542,14 @@
     if (!user) { showErr(errBox, '用户名不能为空'); return; }
     if (authType === 'key' && !privateKey.trim()) { showErr(errBox, '私钥不能为空'); return; }
 
-    var conn = {
-      id: existing ? existing.id : uid(),
-      name: name, host: host, port: port, user: user,
-      authType: authType,
-      command: command,
-      savePass: savePass
-    };
-    if (authType === 'password') {
-      conn.hasPass = true;
-      if (savePass) savePassToLS(conn.id, password);
-      if (!savePass) clearSavedPass(conn.id);
-      // password 不进 conns 记录(不落 localStorage),会话时再取
-    } else {
-      conn.hasPass = false;
-      conn.keyName = privateKey.trim().slice(0, 40) + '...';
-      conn.privateKey = privateKey;           // 随 conns 落 localStorage,见顶部存储模型
-      conn.passphrase = passphrase;
-    }
-
-    if (existing) {
-      var i = state.conns.findIndex(function (c) { return c.id === existing.id; });
-      if (i >= 0) state.conns[i] = conn; else state.conns.push(conn);
-    } else {
-      state.conns.push(conn);
-    }
-    persistConns();
+    var conn = { id: existing ? existing.id : uid(), name: name, host: host, port: port, user: user,
+      authType: authType, command: command, savePass: savePass };
+    try {
+      saveConnection(conn, { host: host, port: port, password: password, privateKey: privateKey, passphrase: passphrase }, existing);
+    } catch (err) { showErr(errBox, err.message); return; }
     el('editor-screen').remove();
-
-    // 保存后立即连接(新建时);编辑时留在列表
-    if (!existing) {
-      if (authType === 'password' && !savePass) sessionPwdMap[conn.id] = password;
-      connect(conn.id);
-    }
-    else { renderHome(); }
+    if (!existing) connect(conn.id);
+    else renderHome();
   }
 
   function showErr(box, msg) { box.textContent = msg; box.style.display = 'block'; }
@@ -438,7 +560,10 @@
 
   function removeConn(id) {
     if (!confirm('删除该连接?')) return;
+    syncConns();
+    delete sessionPwdMap[id];
     clearSavedPass(id);
+    clearSessionKey(id);
     state.conns = state.conns.filter(function (c) { return c.id !== id; });
     persistConns();
     renderHome();
@@ -474,12 +599,20 @@
     if (!conn) return null;
     var spec = {
       name: conn.name || conn.host, host: conn.host, port: conn.port, user: conn.user,
-      authType: conn.authType, command: conn.command || ''
+      authType: conn.authType, command: conn.command || '', fingerprint: conn.fingerprint === undefined ? '' : conn.fingerprint
     };
     if (conn.authType === 'key') {
-      spec.privateKey = conn.privateKey || ''; spec.passphrase = conn.passphrase || '';
+      var key = conn.savePass === true
+        ? (conn.privateKey ? { privateKey: conn.privateKey, passphrase: conn.passphrase || '' } : null)
+        : getSessionKey(conn.id);
+      if (!key) {
+        openEditor(conn.id);
+        return null;
+      }
+      spec.privateKey = key.privateKey;
+      spec.passphrase = key.passphrase || '';
     } else {
-      if (conn.savePass) {
+      if (conn.savePass === true) {
         if (localStorage.getItem(LS_PASS_PREFIX + conn.id) === null) {
           openEditor(conn.id);
           return null;
@@ -494,11 +627,15 @@
   }
 
   function openConnNewTab(id) {
+    syncConns();
     var conn = state.conns.find(function (c) { return c.id === id; });
     if (!conn) return;
     var spec = specFromConn(conn);
     if (!spec) return;
-    var url = location.origin + location.pathname + '#conn=' + encodeURIComponent(JSON.stringify(spec));
+    if (conn.savePass !== true) { openTerminal(spec, conn); return; }
+    // 仅传 id。目标、指纹、初始命令和凭据都必须从新窗口自己的本地记录读取。
+    var launch = { connId: id };
+    var url = location.origin + location.pathname + '#conn=' + encodeURIComponent(JSON.stringify(launch));
     var w = window.open(url, '_blank');
     if (!w) alert('浏览器阻止了新窗口打开,请允许弹窗');
   }
@@ -515,6 +652,7 @@
   // 顶栏「＋ 终端」:选一台机器在当前窗口新开标签页,而不是再复制当前主机。
   // 想要同机第二个终端,直接再选一次同一台即可。
   function openTerminalPicker() {
+    syncConns();
     var old = el('term-pick-screen'); if (old) old.remove();
     var listHtml = state.conns.length
       ? state.conns.map(function (c) {
@@ -557,6 +695,7 @@
   // 生成形如 ?host=&user=&port=&pass=<b64>&cmd= 的链接;打开即自动连接。
   // 密钥方式不支持(与 eooce/webssh 一致):私钥 DLL 后太长且不便共享。
   function genLink(id) {
+    syncConns();
     var conn = state.conns.find(function (c) { return c.id === id; });
     if (!conn) return;
     if (conn.authType === 'key') {
@@ -575,6 +714,10 @@
     params.set('port', conn.port || 22);
     params.set('pass', btoa(unescape(encodeURIComponent(pass)))); // UTF-8 安全 btoa
     if (conn.command) params.set('cmd', conn.command);
+    try {
+      var pin = resolveFingerprint(conn);
+      if (pin) params.set('fp', pin);
+    } catch (err) { alert(err.message); return; }
 
     var url = location.origin + location.pathname + '?' + params.toString();
     showLinkDialog(url);
@@ -619,8 +762,12 @@
   function connectFromUrl() {
     var q = new URLSearchParams(location.search);
     var host = q.get('host'), user = q.get('user'), pass = q.get('pass');
-    if (!host || !user || !q.has('pass')) return;
-    var port = parseInt(q.get('port'), 10) || 22;
+    if (!host || !user || !q.has('pass')) { renderHome(); return; }
+    if (q.has('fp') && (q.getAll('fp').length !== 1 || !q.get('fp'))) {
+      renderHome(); alert('快捷链接中的主机指纹为空或重复'); return;
+    }
+    var port = Number(q.get('port') || 22);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) { renderHome(); alert('端口无效'); return; }
     try {
       pass = decodeURIComponent(escape(atob(pass))); // base64 → UTF-8
     } catch (e) { /* pass 原样 */ }
@@ -628,7 +775,7 @@
       name: q.get('name') || host,
       host: host, port: port, user: user,
       authType: 'password', password: pass,
-      command: q.get('cmd') || ''
+      fingerprint: q.get('fp') || '', command: q.get('cmd') || ''
     };
     openTerminal(spec, { id: 'url', authType: 'password', savePass: false });
   }
@@ -659,17 +806,17 @@
   }
 
   function exportLocalData() {
+    syncConns();
     var cmds = loadCmdStore();
     if (!state.conns.length && !Object.keys(cmds).some(function (key) { return cmds[key].length; })) {
       alert('还没有保存的连接或命令,没有可导出的内容。');
       return;
     }
-    // 连接记录整份拷贝(含 authType/command/hasPass/keyName/privateKey/passphrase 等),
-    // 密码单独存在 webssh.pass.<id>,导出时并回记录里,保证"全部信息"完整。
+    // 只导出允许持久化的字段，未勾选保存的私钥、口令和摘要始终剔除。
+    // 已保存的密码从 webssh.pass.<id> 合并回来。
     var conns = state.conns.map(function (c) {
-      var item = {};
-      Object.keys(c).forEach(function (k) { item[k] = c[k]; });
-      item.password = getSavedPass(c.id) || '';
+      var item = storedConn(c);
+      item.password = item.authType === 'password' && item.savePass === true ? getSavedPass(item.id) : '';
       return item;
     });
     var payload = {
@@ -717,8 +864,7 @@
       if (!src || typeof src !== 'object') return;
       var host = String(src.host == null ? '' : src.host).trim();
       if (!host) return;                        // 没有主机地址的记录直接丢弃
-      var item = {};
-      Object.keys(src).forEach(function (k) { if (k !== 'password') item[k] = src[k]; });
+      var item = storedConn(src);
       item.host = host;
       item.port = parseInt(item.port, 10) || 22;
       item.user = String(item.user == null ? '' : item.user);
@@ -754,8 +900,8 @@
 
   // 写进 state.conns 与 localStorage。密码按存储模型拆到独立键,不进 conns 记录。
   function applyImportedConns(items) {
-    var seen = {};
-    var takenIds = {};
+    var seen = Object.create(null);
+    var takenIds = Object.create(null);
     state.conns.forEach(function (c) {
       seen[connSignature(c)] = true;
       takenIds[c.id] = true;
@@ -763,16 +909,25 @@
     var added = 0, skipped = 0;
     items.forEach(function (item) {
       if (seen[connSignature(item)]) { skipped++; return; }
-      var rec = {};
-      Object.keys(item).forEach(function (k) { if (k !== 'password') rec[k] = item[k]; });
+      var rec = storedConn(item);
       if (!rec.id || takenIds[rec.id]) rec.id = uid();   // id 冲突就换新的,绝不覆盖已有记录
       takenIds[rec.id] = true;
       if (rec.authType === 'password') {
         rec.hasPass = item.hasPass === true || !!item.password;
-        rec.savePass = item.savePass !== false && rec.hasPass;
+        rec.savePass = item.savePass === true && rec.hasPass;
         if (rec.savePass) savePassToLS(rec.id, item.password); else clearSavedPass(rec.id);
       } else {
         rec.hasPass = false;                              // 与新建密钥连接时保持一致
+        if (rec.savePass === true && typeof rec.privateKey === 'string' && rec.privateKey) {
+          rec.keyName = rec.keyName || rec.privateKey.trim().slice(0, 40) + '...';
+        } else {
+          // 导入旧备份时也不能把“未保存”的私钥重新落进 localStorage。
+          delete rec.privateKey;
+          delete rec.passphrase;
+          delete rec.keyName;
+          rec.savePass = false;
+          clearSessionKey(rec.id);
+        }
       }
       state.conns.push(rec);
       seen[connSignature(rec)] = true;
@@ -794,6 +949,7 @@
       readFileText(file, function (text) {
         var parsed = parseImportPayload(text);
         if (!parsed.ok) { alert('导入失败:' + parsed.reason); return; }
+        syncConns();
         // 先算清楚会跳过多少条,让用户确认后再动本地数据
         var sig = {};
         state.conns.forEach(function (c) { sig[connSignature(c)] = true; });
@@ -816,6 +972,15 @@
         var msg = '将导入 ' + fresh + ' 条连接' + (dup ? '(跳过 ' + dup + ' 条已存在的)' : '') +
           (cmdAdded ? ',恢复 ' + cmdAdded + ' 条命令' : '') + '。继续?';
         if (!confirm(msg)) return;
+        syncConns();
+        try {
+          var pins = Object.create(null);
+          parsed.conns.forEach(function (c) {
+            var target = hostIdentity(c);
+            var pin = resolveFingerprint(c, state.conns);
+            if (pin) pins[target] = matchFingerprint(pins[target], pin);
+          });
+        } catch (err) { alert('导入失败:' + err.message); return; }
         if (cmdAdded && !saveCmdStore(cmdStore)) {
           alert('导入失败:浏览器本地存储不可写,命令未保存。');
           return;
@@ -833,33 +998,11 @@
   // ---------- 连接 ----------
   function connect(id) {
     var conn = state.conns.find(function (c) { return c.id === id; });
-    if (!conn) return;
-
-    // 组装连接规范
-    var spec = {
-      name: conn.name,
-      host: conn.host,
-      port: conn.port,
-      user: conn.user
-    };
-    if (conn.authType === 'key') {
-      spec.authType = 'key';
-      spec.privateKey = conn.privateKey;   // 内存
-      spec.passphrase = conn.passphrase || '';
-    } else {
-      spec.authType = 'password';
-      spec.password = conn.savePass ? getSavedPass(id) : sessionPwd(id);
-      if (spec.password === null) return;
-      if (conn.savePass && localStorage.getItem(LS_PASS_PREFIX + id) === null) {
-        alert('没有该连接的密码(未保存凭据)。请编辑连接并输入密码。'); openEditor(id); return;
-      }
-    }
-
-    // 进入连接中界面
-    openTerminal(spec, conn);
+    var spec = specFromConn(conn);
+    if (spec) openTerminal(spec, conn);
   }
 
-  // 临时输入的密码(未勾选保存时,每次连接弹窗输入)
+  // 未保存的密码只在本页复用。
   var sessionPwdMap = {};
   function sessionPwd(id) {
     if (sessionPwdMap[id] !== undefined) return sessionPwdMap[id];
@@ -870,9 +1013,10 @@
   }
 
   function openTerminal(spec, conn) {
+    var existingSession = arguments[2];
     state.view = 'term';
     if (!el('wb-tabbar')) renderWorkbenchShell();
-    addTab(spec, conn || null);
+    addTab(spec, conn || null, existingSession);
   }
 
   // ---------- 工作台外壳 ----------
@@ -890,6 +1034,7 @@
       '<button class="btn" id="btn-newtab" title="新建终端标签">' + uiIcon('plus') + ' 终端</button>' +
       filesBtn +
       '<button class="btn" id="btn-cmd" title="命令板">' + uiIcon('terminal') + ' 命令</button>' +
+      '<button class="btn" id="btn-ai" title="AI 协作链接" disabled>' + uiIcon('link') + ' <span id="ai-label">AI 协作</span></button>' +
       '<button class="btn" id="btn-monitor" title="显示/隐藏资源条">' + uiIcon('chart') + ' 资源</button>' +
       '<span id="status" class="muted" style="font-size:12px"></span>' +
       '</div>' +
@@ -920,6 +1065,7 @@
     el('btn-search').addEventListener('click', toggleSearch);
     el('btn-monitor').addEventListener('click', toggleMonitor);
     el('btn-cmd').addEventListener('click', toggleCmdPane);
+    el('btn-ai').addEventListener('click', openAI);
     if (!desktop) el('btn-files').addEventListener('click', function () {
       var t = activeTab(); if (t) openFileManager(t.spec, false);
     });
@@ -932,7 +1078,7 @@
     return state.tabs.find(function (t) { return t.id === state.activeTabId; }) || null;
   }
 
-  function addTab(spec, conn) {
+  function addTab(spec, conn, existingSession) {
     var id = 'tab' + (++tabSeq);
     var tab = {
       id: id,
@@ -948,30 +1094,57 @@
     el('term-hosts').appendChild(host);
     initTerminal(tab, host);
     activateTab(id);
-    createSession(tab);
+    if (existingSession && existingSession.token) attachSession(tab, existingSession);
+    else createSession(tab);
     return tab;
   }
 
-  function createSession(tab) {
+  function attachSession(tab, session) {
+    var fp = checkedFingerprint(tab.spec.fingerprint);
+    matchFingerprint(fp, session.fingerprint);
+    if (tab.fingerprint) matchFingerprint(tab.fingerprint, fp);
+    syncConns();
+    matchFingerprint(knownFingerprint(tab.spec, state.conns), fp);
+    // 只补全同一目标的缺失指纹。不能写回过期 tab.conn 的密钥或保存开关。
+    var changed = false;
+    state.conns.forEach(function (c) {
+      if (!c.fingerprint && hostIdentity(c) === hostIdentity(tab.spec)) {
+        c.fingerprint = fp;
+        changed = true;
+      }
+    });
+    if (changed) persistConns();
+    tab.fingerprint = fp;
+    tab.sess = session;
+    openTerminalSocket(tab);
+    if (tab.id === state.activeTabId && el('ftp-embed')) openFileManager(tab.spec, true);
+  }
+
+  async function createSession(tab) {
     tab.status = 'connecting';
+    tab.sess = null;
+    if (tab.id === state.activeTabId) {
+      state.active = { spec: tab.spec };
+      closeFtp(); stopMonitor();
+    }
     renderTabbar();
-    fetch('/api/session', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(tab.spec)
-    }).then(parseApiResponse)
-      .then(function (r) {
-        if (!r.ok) throw new Error(r.j.error || '会话创建失败');
-        if (!state.tabs.includes(tab)) return; // 等待连接时可能已经关闭了标签
-        tab.sess = r.j;
-        tab.fingerprint = r.j.fingerprint;
-        openTerminalSocket(tab);
-      })
-      .catch(function (err) {
-        tab.status = 'error';
-        tab.error = err.message;
-        renderTabbar();
-      });
+    try {
+      if (tab.fingerprint) matchFingerprint(tab.fingerprint, tab.spec.fingerprint);
+      var session = await requestSession(tab.spec, function () { return state.tabs.includes(tab); });
+      if (!session) return;
+      if (!state.tabs.includes(tab)) { releaseSession('session', session.token); return; }
+      try { attachSession(tab, session); }
+      catch (err) { releaseSession('session', session.token); throw err; }
+    } catch (err) {
+      tab.status = 'error';
+      tab.error = err.message;
+      renderTabbar();
+    }
+  }
+
+  function terminalVerified(tab) {
+    return !!(tab && tab.sess && tab.sess.token && tab.fingerprint &&
+      tab.sess.fingerprint === tab.fingerprint && tab.spec.fingerprint === tab.fingerprint);
   }
 
   function activateTab(id) {
@@ -994,8 +1167,10 @@
       refitActiveTerminal();
       tab.term.focus();
     }
-    // 桌面端每次切标签都校准右侧面板:同一目标复用会话,换了目标自动重连
-    if (window.innerWidth >= 900) openFileManager(tab.spec, true);
+    // 以已挂载的工作台布局为准。移动端即使没打开文件弹窗，也不能保留其他目标的会话。
+    if (!terminalVerified(tab)) closeFtp();
+    else if (el('ftp-embed')) openFileManager(tab.spec, true);
+    else if (state.ftp && state.ftp.specKey !== ftpSpecKey(tab.spec)) closeFtp();
     refreshMonitor();
   }
 
@@ -1014,6 +1189,7 @@
     var idx = state.tabs.findIndex(function (t) { return t.id === id; });
     if (idx < 0) return;
     var tab = state.tabs[idx];
+    stopAI(tab);
     if (tab.monitorTimer) clearInterval(tab.monitorTimer);
     if (tab.ws) { try { tab.ws.close(); } catch (e) {} }
     if (tab.term) { try { tab.term.dispose(); } catch (e) {} }
@@ -1031,6 +1207,7 @@
 
   function closeAllTabs() {
     state.tabs.slice().forEach(function (t) {
+      stopAI(t);
       if (t.monitorTimer) clearInterval(t.monitorTimer);
       if (t.ws) { try { t.ws.close(); } catch (e) {} }
       if (t.term) { try { t.term.dispose(); } catch (e) {} }
@@ -1044,12 +1221,14 @@
     var bar = el('wb-tabbar'); if (!bar) return;
     var current = activeTab();
     if (current) renderTabStatus(current);
+    renderAI(current);
     bar.innerHTML = state.tabs.map(function (t) {
       var cls = 'wb-tab' + (t.id === state.activeTabId ? ' active' : '') + (t.status === 'closed' || t.status === 'error' ? ' err' : '');
-      return '<div class="' + cls + '" data-id="' + t.id + '" draggable="true" title="双击重命名,可拖拽排序">' +
+      return '<div class="' + cls + '" data-id="' + esc(t.id) + '" draggable="true" title="双击重命名,可拖拽排序">' +
         '<span class="wb-tab-dot"></span>' +
+        (aiPending(t) ? '<span class="ai-pending">AI 待审</span>' : '') +
         '<span class="wb-tab-name">' + esc(t.name) + '</span>' +
-        '<button class="wb-tab-close" data-id="' + t.id + '" title="关闭">✕</button>' +
+        '<button class="wb-tab-close" data-id="' + esc(t.id) + '" title="关闭">✕</button>' +
         '</div>';
     }).join('');
     bar.querySelectorAll('.wb-tab').forEach(function (node) {
@@ -1176,12 +1355,289 @@
     };
     ws.onclose = function () {
       clearInterval(hbTimer);
+      if (tab.ws !== ws) return;
       tab.status = 'closed';
       renderTabbar();
     };
     ws.onerror = function () {
       if (tab.id === state.activeTabId) setStatus('WebSocket 错误', true);
     };
+  }
+
+  // ---------- AI 协作：仅原终端持有审批凭据，链接和回执不写入存储 ----------
+  function aiReady(tab) {
+    return terminalVerified(tab) && tab.sess.reviewKey && tab.status === 'open' && tab.ws && tab.ws.readyState === WebSocket.OPEN;
+  }
+
+  function aiPending(tab) {
+    return !!(tab && tab.ai && tab.ai.job && tab.ai.job.state === 'pending');
+  }
+
+  function stopAI(tab) {
+    var a = tab.ai;
+    if (!a) return;
+    clearTimeout(a.timer);
+    // Only an explicit revocation ends the server lease. Closing a terminal
+    // leaves expiry management available from the home page.
+    tab.ai = null;
+    if (tab === activeTab()) {
+      var dialog = el('ai-dialog');
+      if (dialog.open) dialog.close();
+      clearAIView();
+    }
+  }
+
+  function clearAIView() {
+    el('ai-url').value = '';
+    el('ai-pair-code').value = '';
+    el('ai-recent').textContent = '';
+    el('ai-history').open = false;
+    el('ai-command').textContent = el('ai-output').textContent = el('ai-target').textContent = '';
+    el('ai-approve').onclick = el('ai-reject').onclick = el('ai-grant').onclick = null;
+    el('ai-create').onclick = el('ai-revoke').onclick = el('ai-extend').onclick = null;
+    el('ai-copy').textContent = '复制链接';
+  }
+
+  function aiTimeLeft(expires, offset) {
+    var seconds = Math.max(0, Math.ceil((Date.parse(expires) - Date.now() - (offset || 0)) / 1000));
+    return '剩余 ' + Math.floor(seconds / 60) + ' 分 ' + (seconds % 60) + ' 秒 · ' + new Date(expires).toLocaleString() + ' 到期';
+  }
+
+  function aiExtensionLabel(item) {
+    if (!item.nextExpiry || item.expires === item.nextExpiry) return '已到会话上限';
+    return Date.parse(item.nextExpiry) - Date.parse(item.expires) < 1800000 ? '延至会话上限' : '延长 30 分钟';
+  }
+
+  function confirmAIExtension(item) {
+    return item.nextExpiry && item.nextExpiry !== item.expires && confirm('确认将 ' + item.target + ' 的现有授权延长至 ' +
+      new Date(item.nextExpiry).toLocaleString() + '？\n原链接和权限保持不变，最长不超过原 SSH 会话期限。');
+  }
+
+  function openAIManager() {
+    var dialog = el('ai-manager'), list = el('ai-manager-list'), note = el('ai-manager-note');
+    var refresh = el('ai-manager-refresh'), busy = false, timer, closed = false;
+    el('ai-manager-close').onclick = function () { dialog.close(); };
+    dialog.onclose = function () {
+      closed = true; clearTimeout(timer); list.innerHTML = ''; note.textContent = ''; refresh.onclick = null;
+    };
+    refresh.onclick = function () { update('list'); };
+    dialog.showModal();
+    update('list');
+
+    async function update(action, item) {
+      if (busy || closed) return;
+      if (action === 'extend' && !confirmAIExtension(item)) return;
+      if (action === 'revoke' && !confirm('撤销 ' + item.target + ' 的此条授权？\n链接将立即失效，已批准的操作不会停止。')) return;
+      clearTimeout(timer); busy = refresh.disabled = true;
+      if (!list.innerHTML || action !== 'list') note.textContent = '正在同步…';
+      try {
+        var r = await fetch('/api/ai/manage', {
+          method: 'POST', credentials: 'same-origin', redirect: 'error',
+          headers: { 'Content-Type': 'application/json', 'X-WebSSH-Manage': '1' },
+          signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined,
+          body: JSON.stringify({ action: action, id: item && item.id, expectedExpiry: action === 'extend' ? item.expires : undefined })
+        }).then(parseApiResponse);
+        if (closed) return;
+        if (!r.ok || !Array.isArray(r.j.links)) throw new Error(r.j.error || '暂时无法查看授权');
+        var offset = Date.parse(r.j.serverTime) - Date.now() || 0;
+        note.textContent = (action === 'extend' ? '已延长。' : action === 'revoke' ? '链接已撤销。' : '') +
+          (r.j.links.length ? r.j.links.length + ' 个有效链接' : '此浏览器没有可管理的有效链接。');
+        list.innerHTML = r.j.links.map(function (row, i) {
+          return '<article><strong>' + esc(row.target) + '</strong>' +
+            '<div class="ai-deadline">' + esc(row.mode) + ' · 编号 ' + esc(row.id.slice(-6)) + '</div>' +
+            '<div class="ai-deadline">' + esc(aiTimeLeft(row.expires, offset)) + '</div>' +
+            '<div class="ai-row"><button class="btn sm" id="ai-add-' + i + '"' +
+            (row.expires === row.nextExpiry ? ' disabled' : '') + '>' + aiExtensionLabel(row) + '</button>' +
+            '<button class="btn sm danger" id="ai-end-' + i + '">撤销链接</button></div></article>';
+        }).join('');
+        r.j.links.forEach(function (row, i) {
+          el('ai-add-' + i).onclick = function () { update('extend', row); };
+          el('ai-end-' + i).onclick = function () { update('revoke', row); };
+        });
+      } catch (err) {
+        if (!closed) note.textContent = '尚未确认，请联网后刷新核对：' + err.message;
+      } finally {
+        if (!closed) {
+          busy = refresh.disabled = false;
+          timer = setTimeout(function () { update('list'); }, 10000);
+        }
+      }
+    }
+  }
+
+  function describeAIGrant() {
+    var mode = el('ai-access').value;
+    el('ai-access-hint').classList.toggle('ai-full', mode === 'pair');
+    el('ai-access-hint').textContent = mode === 'pair'
+      ? '核对配对码并授权一次后，该 AI 可在有效期内直接执行任意命令。若当前账号为 root，AI 也拥有 root 权限。'
+      : mode === 'checks' ? '允许持有链接的人执行 uptime、free -h、df -h /，其他命令仍需逐条审批。'
+      : '每条命令都需要你核对后批准。';
+  }
+
+  function openAI() {
+    var tab = activeTab();
+    if (!aiReady(tab) && !(tab && tab.ai && tab.ai.link)) return;
+    if (!tab.ai) tab.ai = { seq: 0 };
+    el('ai-access').value = 'review';
+    el('ai-access').onchange = describeAIGrant;
+    describeAIGrant();
+    var dialog = el('ai-dialog');
+    el('ai-hide').onclick = function () { dialog.close(); };
+    el('ai-manage-all').onclick = openAIManager;
+    dialog.onclose = clearAIView;
+    el('ai-create').onclick = function () { aiAction(tab, 'create'); };
+    el('ai-revoke').onclick = function () { aiAction(tab, 'revoke'); };
+    el('ai-extend').onclick = function () {
+      var a = tab.ai;
+      if (a && a.link && confirmAIExtension(a)) aiAction(tab, 'extend');
+    };
+    el('ai-copy').onclick = async function () {
+      var field = el('ai-url'), url = field.value;
+      if (!url) return;
+      try {
+        await navigator.clipboard.writeText(url);
+      } catch (e) {
+        if (field.value !== url) return;
+        field.focus(); field.select();
+        if (!document.execCommand('copy')) { el('ai-copy').textContent = '请手动复制'; return; }
+      }
+      if (field.value === url) el('ai-copy').textContent = '已复制';
+    };
+    dialog.showModal();
+    renderAI(tab);
+  }
+
+  function renderAI(tab) {
+    var button = el('btn-ai'); if (!button) return;
+    var a = tab && tab.ai;
+    button.disabled = !aiReady(tab) && !(a && a.link);
+    button.classList.toggle('ai-live', !!(a && a.link));
+    button.classList.toggle('ai-full', !!(a && a.paired));
+    el('ai-label').textContent = aiPending(tab) ? 'AI 待审批' : a && a.paired ? 'AI 已授权' : a && a.link ? 'AI 协作中' : 'AI 协作';
+    var dialog = el('ai-dialog');
+    if (!dialog.open || !a) return;
+    el('ai-target').textContent = (a.link ? a.target : aiTarget(tab)) + (a.link && !aiReady(tab) ? ' · 终端离线，审批通过网页同步' : '');
+    el('ai-error').textContent = a.error || '';
+    el('ai-error').hidden = !a.error;
+    el('ai-start').hidden = !!a.link;
+    el('ai-live').hidden = !a.link;
+    el('ai-create').disabled = !!a.busy || !aiReady(tab);
+    el('ai-access').disabled = !!a.busy;
+    el('ai-revoke').disabled = !!a.busy;
+    if (!a.link) {
+      el('ai-url').value = '';
+      el('ai-copy').textContent = '复制链接';
+      el('ai-command').textContent = el('ai-output').textContent = '';
+      el('ai-approve').onclick = el('ai-reject').onclick = el('ai-grant').onclick = null;
+      el('ai-pair-code').value = '';
+      el('ai-recent').textContent = '';
+      el('ai-history').open = false;
+      return;
+    }
+    var url = location.origin + '/ai/' + a.link;
+    el('ai-mode').classList.toggle('ai-full', !!a.pairMode);
+    el('ai-mode').textContent = a.paired ? '已授权：配对客户端可按上述账号权限执行任意命令，无需逐条审批。'
+      : a.pairMode ? '会话授权：请让 AI 申请配对，并通过原聊天把 8 位配对码告诉你。'
+      : a.checks ? '已预批 uptime、free -h、df -h /，其他命令需逐条审批。' : '所有命令均需你逐条审批。';
+    if (el('ai-url').value !== url) el('ai-url').value = url;
+    el('ai-expiry').textContent = '协作链接 ' + (a.managerID || '').slice(-6) + ' · ' + aiTimeLeft(a.expires, a.clockOffset);
+    el('ai-extend').textContent = aiExtensionLabel(a);
+    el('ai-extend').disabled = !!a.busy || !a.nextExpiry || a.nextExpiry === a.expires;
+    el('ai-extension-note').textContent = (a.extended ? '有效期已延长。' : '') + '撤销不会停止已批准的命令。';
+    var job = a.job, result = job && job.result;
+    var pairing = !!(job && job.pairing && aiPending(tab));
+    var statuses = { pending: pairing ? '确认 AI 配对申请' : '等待你审批', paired: '配对完成，等待命令…', running: '执行中…', rejected: '已拒绝，未执行', done: '执行结束' };
+    var status = job ? statuses[job.state] : a.pairMode ? '等待 AI 申请配对…' : '等待 AI 提交命令…';
+    if (result) status = (result.error || '执行结束 · 退出码 ' + result.exitCode) + (result.truncated ? ' · 输出已截断' : '');
+    // Do not reinsert the command during polling: preserve selection and scroll.
+    if (el('ai-status').textContent !== status) el('ai-status').textContent = status;
+    if (el('ai-command').textContent !== (job ? job.command : '')) el('ai-command').textContent = job ? job.command : '';
+    el('ai-command').hidden = !job || !!job.pairing;
+    var output = result ? result.output || '（无输出）' : '';
+    if (el('ai-output').textContent !== output) el('ai-output').textContent = output;
+    el('ai-output').hidden = !result;
+    el('ai-review').hidden = !aiPending(tab);
+    el('ai-history').hidden = !(a.recent && a.recent.length);
+    var recent = (a.recent || []).join('\n');
+    if (el('ai-recent').textContent !== recent) el('ai-recent').textContent = recent;
+    el('ai-single-warning').hidden = el('ai-approve').hidden = pairing;
+    el('ai-pair-review').hidden = el('ai-grant').hidden = !pairing;
+    if (!pairing) el('ai-pair-code').value = '';
+    el('ai-grant').disabled = el('ai-approve').disabled = el('ai-reject').disabled = !!a.busy || !!a.error;
+    el('ai-approve').onclick = job && !pairing ? function () { aiAction(tab, 'approve', job.receipt); } : null;
+    el('ai-grant').onclick = pairing ? function () {
+      var code = el('ai-pair-code').value.trim().toUpperCase();
+      if (!/^[A-F0-9]{8}$/.test(code)) { alert('请输入 AI 返回的 8 位配对码'); return; }
+      if (confirm('授权此 AI 以 ' + a.target + ' 的全部权限执行命令？\n\n无需再次审批。它可以读取密钥、删除数据或修改系统。撤销和到期不能撤回已执行的操作。')) {
+        aiAction(tab, 'grant', job.receipt, code);
+      }
+    } : null;
+    el('ai-reject').onclick = job && function () { aiAction(tab, 'reject', job.receipt); };
+  }
+
+  function aiTarget(tab) {
+    return tab.spec.user + '@' + tab.spec.host + ':' + (tab.spec.port || 22);
+  }
+
+  function aiRequest(a, action, receipt, code) {
+    return fetch('/api/ai', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, redirect: 'error', referrerPolicy: 'strict-origin',
+      keepalive: action === 'revoke', signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined,
+      body: JSON.stringify({ token: a.session.token, reviewKey: a.session.reviewKey, action: action, link: a.link, receipt: receipt,
+        checks: action === 'create' && el('ai-access').value === 'checks',
+        pairMode: action === 'create' && el('ai-access').value === 'pair', pairCode: code,
+        expectedExpiry: action === 'extend' ? a.expires : undefined })
+    }).then(parseApiResponse);
+  }
+
+  async function aiAction(tab, action, receipt, code) {
+    var a = tab.ai;
+    if (!a || a.busy) return;
+    if (action !== 'status' && tab !== activeTab()) return;
+    if (action === 'create') {
+      if (!aiReady(tab) || a.link) return;
+      if (el('ai-access').value === 'pair' && window.isSecureContext === false) {
+        alert('会话授权需要 HTTPS 或本机安全环境'); return;
+      }
+      // Keep the original approval capability across WebSocket reconnects.
+      // Never retarget a pending request to the new terminal.
+      a.session = tab.sess;
+      a.target = aiTarget(tab);
+    } else if (!a.link) return;
+    if ((action === 'approve' || action === 'reject' || action === 'grant') && (!aiPending(tab) || !receipt || receipt !== a.job.receipt)) return;
+    if (action === 'grant' && (!a.pairMode || !a.job.pairing || !code)) return;
+    clearTimeout(a.timer);
+    var seq = ++a.seq;
+    a.busy = action !== 'status';
+    if (a.busy) renderAI(tab);
+    var pending = aiPending(tab);
+    try {
+      var r = await aiRequest(a, action, receipt, code);
+      if (tab.ai !== a || a.seq !== seq) return;
+      if (r.status === 410 || (r.ok && action === 'revoke')) {
+        a.link = a.job = a.session = null; a.extended = false;
+        a.paired = a.pairMode = false; a.recent = null;
+        if (tab === activeTab()) { el('ai-access').value = 'review'; describeAIGrant(); }
+        a.error = r.ok ? '链接已撤销' : '链接已过期或失效';
+      } else {
+        if (!r.ok || !/^[a-f0-9]{32}$/.test(r.j.link) || (a.link && a.link !== r.j.link)) throw new Error(r.j.error || '协作链接无效');
+        if (tab === activeTab() && a.job && a.job.receipt !== (r.j.job && r.j.job.receipt)) el('ai-pair-code').value = '';
+        a.link = r.j.link; a.expires = r.j.expires; a.checks = r.j.checks; a.job = r.j.job; a.error = '';
+        a.managerID = r.j.managerID; a.nextExpiry = r.j.nextExpiry;
+        a.clockOffset = Date.parse(r.j.serverTime) - Date.now() || 0;
+        if (action === 'extend') a.extended = true;
+        a.pairMode = r.j.pairMode; a.paired = r.j.paired; a.recent = r.j.recent;
+      }
+    } catch (err) {
+      if (tab.ai === a && a.seq === seq) a.error = '同步失败：' + err.message;
+    } finally {
+      if (tab.ai === a && a.seq === seq) {
+        a.busy = false;
+        if (a.link) a.timer = setTimeout(function () { aiAction(tab, 'status'); }, 2000);
+        if (pending !== aiPending(tab)) renderTabbar();
+        else if (tab === activeTab()) renderAI(tab);
+      }
+    }
   }
 
   // ---------- 终端剪贴板 ----------
@@ -1308,8 +1764,10 @@
   }
 
   function stopMonitor() {
-    var t = activeTab();
-    if (t && t.monitorTimer) { clearInterval(t.monitorTimer); t.monitorTimer = null; }
+    // activateTab 已经切到了新标签，旧定时器还在上一个标签上。
+    state.tabs.forEach(function (t) {
+      if (t.monitorTimer) { clearInterval(t.monitorTimer); t.monitorTimer = null; }
+    });
   }
 
   // ---------- 命令板 ----------
@@ -1502,7 +1960,7 @@
     stopMonitor();
     var bar = el('wb-resbar'); if (!bar || bar.style.display === 'none') return;
     var t = activeTab(); if (!t) return;
-    if (!state.ftp || !state.ftp.token) {
+    if (!terminalVerified(t) || !state.ftp || !state.ftp.token || state.ftp.specKey !== ftpSpecKey(t.spec)) {
       bar.innerHTML = '<span class="muted">资源监控需要右侧 SFTP 面板连接</span>';
       return;
     }
@@ -1511,15 +1969,16 @@
   }
 
   function sampleMonitor(bar) {
-    var t = activeTab();
-    if (!t || !state.ftp || !state.ftp.token) return;
-    fetch('/api/sftp/monitor?token=' + encodeURIComponent(state.ftp.token))
+    var t = activeTab(), ftp = state.ftp;
+    if (!terminalVerified(t) || !ftp || !ftp.token || ftp.specKey !== ftpSpecKey(t.spec)) return;
+    fetch('/api/sftp/monitor?token=' + encodeURIComponent(ftp.token))
       .then(function (res) {
         return res.text().then(function (tx) {
           try { return JSON.parse(tx); } catch (e) { return { error: '监控返回异常' }; }
         });
       })
       .then(function (j) {
+        if (state.ftp !== ftp || activeTab() !== t || bar.style.display === 'none') return;
         if (!j || j.error) { bar.innerHTML = '<span class="muted">' + esc((j && j.error) || '监控不可用') + '</span>'; return; }
         bar.innerHTML = resBarHtml(j);
       })
@@ -1530,9 +1989,9 @@
     function meter(label, pct, extra) {
       var p = Math.max(0, Math.min(100, Number(pct) || 0));
       var cls = p >= 90 ? ' hi' : (p >= 70 ? ' mid' : '');
-      return '<span class="res-item"><span class="res-label">' + label + '</span>' +
+      return '<span class="res-item"><span class="res-label">' + esc(label) + '</span>' +
         '<span class="res-track"><span class="res-fill' + cls + '" style="width:' + p.toFixed(0) + '%"></span></span>' +
-        '<span class="res-val">' + p.toFixed(0) + '%' + (extra ? ' (' + extra + ')' : '') + '</span></span>';
+        '<span class="res-val">' + p.toFixed(0) + '%' + (extra ? ' (' + esc(extra) + ')' : '') + '</span></span>';
     }
     return meter('CPU', j.cpuPercent, (j.cpuCount || 0) + ' 核') +
       meter('内存', j.memPercent, fmtSize(j.memUsed) + '/' + fmtSize(j.memTotal)) +
@@ -1574,28 +2033,33 @@
 
   // ---------- SFTP 文件管理器 ----------
   // embedded=true:渲染进右侧面板(桌面);false:全屏弹窗(移动端)。
-  // 同一目标(user@host:port)复用已有 SFTP 会话;换了目标就重连,
-  // 旧会话不在前端强杀,由服务端空闲回收器(30 分钟无操作)兜底关闭。
+  // 仅在终端认证后连接，复用范围包括完整指纹。切换目标即释放旧会话。
   function openFileManager(spec, embedded) {
-    embedded = embedded || false;
-    var key = ftpSpecKey(spec);
-    if (state.ftp && state.ftp.token && state.ftp.specKey === key && el('ftp-body')) {
-      // 面板已打开且连的就是这个目标:无需重建
+    var tab = activeTab();
+    if (!terminalVerified(tab) || ftpSpecKey(spec) !== ftpSpecKey(tab.spec)) {
+      if (!embedded) setStatus('请先完成终端主机指纹校验和登录', true);
       return;
     }
-    if (!state.ftp || state.ftp.specKey !== key) {
-      // 目标不同(或首次):丢弃旧引用,下面走重连
-      state.ftp = null;
+    try { matchFingerprint(tab.fingerprint, resolveFingerprint(spec)); }
+    catch (err) { closeFtp(); setStatus(err.message, true); return; }
+    var key = ftpSpecKey(spec);
+    if (state.ftp && state.ftp.specKey !== key) closeFtp();
+    var ftp = state.ftp;
+    if (ftp && (ftp.token || ftp.connecting) && el('ftp-body')) return;
+    var container = embedded && el('ftp-embed');
+    if (embedded && !container) return;
+    if (!ftp || !ftp.token) {
+      // 先占位再发请求。即使 A → B → A，两次 A 也有不同的对象身份。
+      ftp = { specKey: key, connecting: true, token: null, cwd: '/', entries: [], selected: {}, clip: null };
+      state.ftp = ftp;
     }
 
     // 渲染容器:桌面右侧面板 / 移动弹窗
-    var container;
+    var targetHtml = esc(spec.user || '') + '@' + esc(spec.host || '');
     if (embedded) {
-      container = el('ftp-embed');
-      if (!container) return;
       container.innerHTML =
         '<div class="ftp-embed-head"><h3>📁 SFTP</h3>' +
-        '<span class="muted" style="font-size:11px">' + (spec.user || '') + '@' + (spec.host || '') + '</span>' +
+        '<span class="muted" style="font-size:11px">' + targetHtml + '</span>' +
         '<span class="spacer"></span>' +
         '<button class="btn sm" id="ftp-refresh" title="刷新当前目录">⟳ 刷新</button></div>' +
         '<div class="err-banner" id="ftp-err" style="display:none"></div>' +
@@ -1613,7 +2077,7 @@
       var html =
         '<div class="screen open" id="ftp-screen"><div class="card ftp-card">' +
         '<div class="ftp-head"><h3>📁 SFTP 文件管理</h3>' +
-        '<span class="muted" style="font-size:12px">' + (spec.user || '') + '@' + (spec.host || '') + '</span>' +
+        '<span class="muted" style="font-size:12px">' + targetHtml + '</span>' +
         '<span class="spacer"></span>' +
         '<button class="btn sm" id="ftp-close">✕</button></div>' +
         '<div class="err-banner" id="ftp-err" style="display:none"></div>' +
@@ -1636,9 +2100,13 @@
     var refreshBtn = el('ftp-refresh'), upBtn = el('ftp-up'),
       fileInput = el('ftp-fileinput'), closeBtn = el('ftp-close'),
       pathInput = el('ftp-path');
-    if (refreshBtn) refreshBtn.addEventListener('click', function () { ftpList(state.ftp && state.ftp.cwd); });
+    if (refreshBtn) refreshBtn.addEventListener('click', function () {
+      if (state.ftp !== ftp) return;
+      if (ftp.token) ftpList(ftp.cwd); else openFileManager(spec, embedded);
+    });
     if (upBtn) upBtn.addEventListener('click', function () {
-      var p = (state.ftp && state.ftp.cwd) || '/';
+      if (state.ftp !== ftp) return;
+      var p = ftp.cwd || '/';
       var up = p.replace(/\/+$/, '');
       var idx = up.lastIndexOf('/');
       ftpList(idx > 0 ? up.slice(0, idx) : '/');
@@ -1647,39 +2115,53 @@
     var actionBar = el('ftp-actionbar');
     if (actionBar) actionBar.addEventListener('click', function (e) {
       var b = e.target.closest('[data-act]');
-      if (!b || b.disabled) return;
+      if (!b || b.disabled || state.ftp !== ftp) return;
       runFtpAct(b.dataset.act, b.dataset.path);
     });
     bindFtpDropzone(el('ftp-body'));
     bindFtpDropzone(el('ftp-dropzone'));
     if (fileInput) fileInput.addEventListener('change', function (e) {
+      if (state.ftp !== ftp) return;
       var files = e.target.files;
       if (!files || !files.length) return;
       ftpUploadFiles(files);
       e.target.value = '';
     });
-    if (closeBtn) closeBtn.addEventListener('click', function () { closeFtp(true); });
+    if (closeBtn) closeBtn.addEventListener('click', function () { if (state.ftp === ftp) closeFtp(true); });
     // 路径输入框:回车直达
     if (pathInput) pathInput.addEventListener('keydown', function (e) {
-      if (e.key !== 'Enter') return;
+      if (e.key !== 'Enter' || state.ftp !== ftp) return;
       var v = pathInput.value.trim();
       if (!v) return;
       ftpList(v);
     });
 
     // 建立 SFTP 会话(复用当前连接凭据)
-    if (!state.ftp || !state.ftp.token) {
-      fetch('/api/sftp/connect', {
+    if (!ftp.token) {
+      var request = fetch('/api/sftp/connect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(spec)
-      }).then(parseApiResponse)
-        .then(function (r) {
-          if (!r.ok) throw new Error(r.j.error || 'SFTP 连接失败');
-          state.ftp = { token: r.j.token, cwd: '/', entries: [], selected: {}, clip: null, embedded: embedded, specKey: key };
-          ftpList('/');
-        })
-        .catch(function (err) { showFtpErr(err.message); });
+      }).then(parseApiResponse).then(function (r) {
+        if (!r.ok || !r.j || !r.j.token) throw new Error((r.j && r.j.error) || 'SFTP 连接失败');
+        try {
+          if (state.ftp !== ftp) { releaseSession('sftp', r.j.token); return; }
+          matchFingerprint(tab.fingerprint, r.j.fingerprint);
+          matchFingerprint(tab.fingerprint, resolveFingerprint(spec));
+          if (!terminalVerified(activeTab()) || ftpSpecKey(activeTab().spec) !== key) throw new Error('终端已切换');
+          return r.j.token;
+        } catch (err) { releaseSession('sftp', r.j.token); throw err; }
+      });
+      handleFtpResult(ftp, request, function (token) {
+        ftp.connecting = false;
+        ftp.token = token;
+        ftpList('/');
+        refreshMonitor();
+      }, function (msg) {
+        ftp.connecting = false;
+        el('ftp-body').textContent = 'SFTP 连接失败';
+        showFtpErr(msg);
+      });
     } else {
       renderFtp(); // 重开文件弹窗时,把已有会话的目录渲染到新的列表节点
     }
@@ -1687,17 +2169,34 @@
 
   // SFTP 会话的身份:同一目标复用同一会话。端口缺省按 22 处理。
   function ftpSpecKey(spec) {
-    return (spec.user || '') + '@' + (spec.host || '') + ':' + (spec.port || 22);
+    return JSON.stringify([spec.user || '', spec.host || '', String(spec.port || 22), spec.fingerprint]);
+  }
+
+  // 成功、失败都只交给发起请求时的会话，避免迟到的回调操作新面板。
+  function handleFtpResult(ftp, request, onSuccess, onError) {
+    return request.then(function (result) {
+      if (state.ftp === ftp) onSuccess(result);
+    }).catch(function (err) {
+      if (state.ftp !== ftp) return;
+      if (onError) onError(err.message); else showFtpErr(err.message);
+    });
   }
 
   // keepState=true 时只拆 UI,保留 SFTP 会话——移动端关掉文件弹窗后,
   // 顶部资源条仍在轮询,不能顺手把会话一起丢掉。
   function closeFtp(keepState) {
+    var ftp = state.ftp;
+    // 先失效再拆 DOM，防止重命名输入框失焦等事件提交到另一个目标。
+    if (!keepState || !ftp || !ftp.token) state.ftp = null;
+    if (ftp && ftp.disposeEditor) ftp.disposeEditor();
+    var menu = el('ftp-context'); if (menu) menu.remove();
+    var attrs = el('ftp-attrs-screen'); if (attrs) attrs.remove();
     var scr = el('ftp-screen'); if (scr) scr.remove();
-    if (keepState && state.ftp && state.ftp.token) return;
+    if (state.ftp) return;
+    if (ftp && ftp.token) releaseSession('sftp', ftp.token);
+    // 资源条可能处于隐藏状态，不能等到下一次采样才清掉旧目标的数据。
+    var bar = el('wb-resbar'); if (bar) bar.innerHTML = '';
     var emb = el('ftp-embed'); if (emb) emb.innerHTML = '';
-    state.ftp = null;
-    state.ftpEmbed = false;
   }
 
   // 判断是否已连接 SFTP
@@ -1707,8 +2206,8 @@
 
   function renderFtp() {
     var body = el('ftp-body');
-    if (!body) return;
-    var ftp = state.ftp || { cwd: '/', entries: [], selected: {} };
+    if (!body || !ftpReady()) return;
+    var ftp = state.ftp;
     if (!ftp.selected) ftp.selected = {};
     var pathInput = el('ftp-path');
     if (pathInput) pathInput.value = ftp.cwd || '/';
@@ -1926,12 +2425,11 @@
     delete body.dataset.dragging;
     body.querySelectorAll('.drop-target').forEach(function (n) { n.classList.remove('drop-target'); });
     if (!sources.length) return;
-    ftpApi('POST', '/api/sftp/move?token=' + encodeURIComponent(ftp.token), { sources: sources, dst: dest })
-      .then(function (j) {
-        if (j.errors && j.errors.length) showFtpErr('部分失败: ' + j.errors.join('; '));
-        ftpList(ftp.cwd);
-      })
-      .catch(function (err) { showFtpErr(err.message); });
+    var request = ftpApi('POST', '/api/sftp/move?token=' + encodeURIComponent(ftp.token), { sources: sources, dst: dest });
+    handleFtpResult(ftp, request, function (j) {
+      if (j.errors && j.errors.length) showFtpErr('部分失败: ' + j.errors.join('; '));
+      ftpList(ftp.cwd);
+    });
   }
 
   // 框选:从列表空白处按住左键拖出矩形,与矩形相交的行全部选中。
@@ -1939,6 +2437,7 @@
   function bindFtpMarquee(body) {
     if (body.dataset.marqueeBound) return;
     body.dataset.marqueeBound = '1';
+    var ftp = state.ftp;
     var startY = null, active = false, band = null;
     body.addEventListener('mousedown', function (e) {
       if (e.button !== 0) return;
@@ -1947,6 +2446,7 @@
       startY = e.clientY - body.getBoundingClientRect().top + body.scrollTop;
       active = false;
       var move = function (ev) {
+        if (state.ftp !== ftp) return;
         var cur = ev.clientY - body.getBoundingClientRect().top + body.scrollTop;
         if (!active && Math.abs(cur - startY) < 3) return;
         if (!active) { active = true; band = document.createElement('div'); band.className = 'ftp-marquee'; body.appendChild(band); }
@@ -1958,15 +2458,14 @@
           var rt = rowEl.offsetTop, rb = rt + rowEl.offsetHeight;
           if (rb >= lo && rt <= hi) next[rowEl.dataset.path] = true;
         });
-        var ftp = state.ftp;
-        if (ftp) { ftp.selected = next; }
+        ftp.selected = next;
         // 只更新行高亮,不整体重渲染(重渲染会打断拖拽)
         body.querySelectorAll('.ftp-item').forEach(function (rowEl) {
           rowEl.classList.toggle('selected', !!next[rowEl.dataset.path]);
         });
       };
       var up = function () {
-        if (active) { renderFtp(); } // 框选完同步复选框状态
+        if (active && state.ftp === ftp) { renderFtp(); } // 框选完同步复选框状态
         startY = null; active = false;
         if (band) { band.remove(); band = null; }
         window.removeEventListener('mousemove', move);
@@ -1987,7 +2486,7 @@
     var editBtn = (!e.isDir && e.size <= 1048576)
       ? '<button class="btn txt" data-act="edit" title="编辑">编辑</button>'
       : '<button class="btn txt" data-act="edit" title="目录或超过 1 MiB,不可在线编辑" disabled>编辑</button>';
-    return '<div class="ftp-item' + (e.isDir ? ' dir' : '') + sel + '" data-path="' + esc(e.path) + '" data-dir="' + e.isDir + '" data-size="' + (e.size || 0) + '" data-mode="' + esc(e.mode || '') + '" draggable="false">' +
+    return '<div class="ftp-item' + (e.isDir ? ' dir' : '') + sel + '" data-path="' + esc(e.path) + '" data-dir="' + !!e.isDir + '" data-size="' + esc(e.size || 0) + '" data-mode="' + esc(e.mode || '') + '" draggable="false">' +
       '<input class="ftp-select" type="checkbox" aria-label="选择 ' + esc(e.name) + '">' +
       '<span class="ftp-item-icon">' + (e.isDir ? '📁' : '📄') + '</span>' +
       '<span class="ftp-item-main">' +
@@ -2084,6 +2583,7 @@
   }
 
   function showFtpContext(x, y, isBlank, path) {
+    var ftp = state.ftp;
     var old = el('ftp-context'); if (old) old.remove();
     var items = isBlank ? ftpContextBlankItems() : ftpContextFileItems(path || null);
     var menu = document.createElement('div');
@@ -2093,7 +2593,7 @@
       if (it.sep) return '<div class="sep"></div>';
       // sepBefore 的项前插分隔线,与 komari 的分组一致
       var pre = it.sepBefore ? '<div class="sep"></div>' : '';
-      return pre + '<button data-act="' + it.act + '"' + (it.disabled ? ' disabled' : '') +
+      return pre + '<button data-act="' + esc(it.act) + '"' + (it.disabled ? ' disabled' : '') +
         (it.path ? ' data-path="' + esc(it.path) + '"' : '') +
         (it.danger ? ' class="danger"' : '') + '>' + esc(it.label) + '</button>';
     }).join('');
@@ -2106,7 +2606,7 @@
       b.addEventListener('click', function () {
         var act = b.dataset.act;
         menu.remove();
-        runFtpAct(act, b.dataset.path);
+        if (state.ftp === ftp) runFtpAct(act, b.dataset.path);
       });
     });
     setTimeout(function () {
@@ -2120,7 +2620,7 @@
 
   // 动作分发:工具栏、行内按钮、右键菜单三处共用,保证语义一致
   function runFtpAct(act, path) {
-    var ftp = state.ftp; if (!ftp) return;
+    var ftp = state.ftp; if (!ftpReady()) return;
     var sel = selectedFtpPaths();
     if (act === 'download') { if (path) ftpDownload(path); else sel.forEach(ftpDownload); }
     if (act === 'edit') { var p = path || sel[0]; if (p) { var en = ftp.entries.filter(function (e) { return e.path === p; })[0]; ftpEdit(p, en ? en.size : 0); } }
@@ -2153,11 +2653,11 @@
     });
     if (!sources.length) return;
     var url = '/api/sftp/' + (clip.mode === 'cut' ? 'move' : 'copy') + '?token=' + encodeURIComponent(ftp.token);
-    ftpApi('POST', url, { sources: sources, dst: dir }).then(function (j) {
+    handleFtpResult(ftp, ftpApi('POST', url, { sources: sources, dst: dir }), function (j) {
       if (j.errors && j.errors.length) showFtpErr('部分失败: ' + j.errors.join('; '));
       if (clip.mode === 'cut') ftp.clip = null;
       ftpList(ftp.cwd);
-    }).catch(function (err) { showFtpErr(err.message); });
+    });
   }
 
   // 源等于目标、或目标在源目录内部 → 非法移动(komari 的 isInvalidMoveDestination)
@@ -2190,17 +2690,15 @@
       '&q=' + encodeURIComponent(q) +
       '&content=' + (ftp.searchContent ? '1' : '0') +
       '&case=' + (ftp.searchCase ? '1' : '0');
-    ftpApi('GET', url)
-      .then(function (j) {
-        ftp.searching = false;
-        ftp.searchResult = j;
-        renderFtp();
-      })
-      .catch(function (err) {
-        ftp.searching = false;
-        renderFtp();
-        showFtpErr(err.message);
-      });
+    handleFtpResult(ftp, ftpApi('GET', url), function (j) {
+      ftp.searching = false;
+      ftp.searchResult = j;
+      renderFtp();
+    }, function (msg) {
+      ftp.searching = false;
+      renderFtp();
+      showFtpErr(msg);
+    });
   }
 
   // 搜索结果面板:命中列表(path:line)+ 截断/超时提示,可点击跳到所在目录。
@@ -2260,11 +2758,11 @@
     var ftp = state.ftp, clip = ftp && ftp.clip;
     if (!ftp || !clip || !clip.paths.length) { showFtpErr('剪贴板为空'); return; }
     var url = '/api/sftp/' + (clip.mode === 'cut' ? 'move' : 'copy') + '?token=' + encodeURIComponent(ftp.token);
-    ftpApi('POST', url, { sources: clip.paths, dst: ftp.cwd }).then(function (j) {
+    handleFtpResult(ftp, ftpApi('POST', url, { sources: clip.paths, dst: ftp.cwd }), function (j) {
       if (j.errors && j.errors.length) showFtpErr('部分失败: ' + j.errors.join('; '));
       if (clip.mode === 'cut') ftp.clip = null;
       ftpList(ftp.cwd);
-    }).catch(function (err) { showFtpErr(err.message); });
+    });
   }
 
   // 目录打包下载:交给浏览器直接拉 zip 流
@@ -2302,9 +2800,8 @@
     var endpoint = kind === 'dir' ? '/api/sftp/mkdir' : '/api/sftp/mkfile';
     var payload = { path: target };
     ftp.createMode = null;
-    ftpApi('POST', endpoint + '?token=' + encodeURIComponent(ftp.token), payload)
-      .then(function () { ftpList(ftp.cwd); })
-      .catch(function (err) { showFtpErr(err.message); renderFtp(); });
+    var request = ftpApi('POST', endpoint + '?token=' + encodeURIComponent(ftp.token), payload);
+    handleFtpResult(ftp, request, function () { ftpList(ftp.cwd); }, function (msg) { showFtpErr(msg); renderFtp(); });
   }
 
   // 新建空文件或目录的入口都保留在 ftpMkfile 片段附近,方便回归测试覆盖两条动作链。
@@ -2320,18 +2817,21 @@
 
 
   function ftpList(dir) {
-    var ftp = state.ftp; if (!ftp) return;
+    var ftp = state.ftp; if (!ftpReady()) return;
     var body = el('ftp-body');
     if (body) body.innerHTML = '<div class="muted" style="padding:16px">加载中...</div>';
-    ftpApi('GET', '/api/sftp/list?token=' + encodeURIComponent(ftp.token) + '&path=' + encodeURIComponent(dir || ''))
-      .then(function (j) {
-        ftp.cwd = j.path || dir || '/';
-        ftp.entries = j.entries || [];
-        // 换目录后旧选中项可能已不存在,先清掉,避免复制/删除打到失效路径
-        ftp.selected = filterStaleSelection(ftp.entries, ftp.selected);
-        if (el('ftp-body')) renderFtp();
-      })
-      .catch(function (err) { showFtpErr(err.message); });
+    var request = ftpApi('GET', '/api/sftp/list?token=' + encodeURIComponent(ftp.token) + '&path=' + encodeURIComponent(dir || ''));
+    ftp.listRequest = request;
+    handleFtpResult(ftp, request, function (j) {
+      if (ftp.listRequest !== request) return;
+      ftp.cwd = j.path || dir || '/';
+      ftp.entries = j.entries || [];
+      // 换目录后旧选中项可能已不存在,先清掉,避免复制/删除打到失效路径
+      ftp.selected = filterStaleSelection(ftp.entries, ftp.selected);
+      if (el('ftp-body')) renderFtp();
+    }, function (msg) {
+      if (ftp.listRequest === request) showFtpErr(msg);
+    });
   }
 
   function ftpApi(method, url, body) {
@@ -2363,10 +2863,10 @@
   }
 
   function ftpDelete(path) {
-    if (!confirm('删除 ' + path + ' ?')) return;
-    ftpApi('POST', '/api/sftp/delete?token=' + encodeURIComponent(state.ftp.token), { path: path })
-      .then(function () { ftpList(state.ftp.cwd); })
-      .catch(function (err) { showFtpErr(err.message); });
+    var ftp = state.ftp;
+    if (!ftpReady() || !confirm('删除 ' + path + ' ?')) return;
+    var request = ftpApi('POST', '/api/sftp/delete?token=' + encodeURIComponent(ftp.token), { path: path });
+    handleFtpResult(ftp, request, function () { ftpList(ftp.cwd); });
   }
 
   function ftpEdit(path, size) {
@@ -2376,14 +2876,16 @@
     }
     var ftp = state.ftp;
     if (!ftp) return;
-    ftpApi('GET', '/api/sftp/edit?token=' + encodeURIComponent(ftp.token) + '&path=' + encodeURIComponent(path))
-      .then(function (j) { openFtpEditor(j.path || path, j.content || '', Number(j.size || 0)); })
-      .catch(function (err) { showFtpErr(err.message); });
+    var request = ftpApi('GET', '/api/sftp/edit?token=' + encodeURIComponent(ftp.token) + '&path=' + encodeURIComponent(path));
+    handleFtpResult(ftp, request, function (j) {
+      if (el('ftp-body')) openFtpEditor(j.path || path, j.content || '', Number(j.size || 0));
+    });
   }
 
   function openFtpEditor(path, content, size) {
-    var old = el('ftp-edit-screen');
-    if (old) old.remove();
+    var ftp = state.ftp;
+    if (!ftpReady()) return;
+    if (ftp.disposeEditor) ftp.disposeEditor();
     var screen = document.createElement('div');
     screen.id = 'ftp-edit-screen';
     screen.className = 'screen open ftp-edit-screen';
@@ -2423,9 +2925,11 @@
       if (getValue() !== savedContent) { e.preventDefault(); e.returnValue = ''; }
     }
     window.addEventListener('beforeunload', guard);
+    ftp.disposeEditor = dispose;
     function dispose() {
       window.removeEventListener('beforeunload', guard);
       screen.remove();
+      ftp.disposeEditor = null;
     }
 
     var GUTTER_MAX = 2000; // 超大文件不渲行号槽,避免几万个 DOM 节点卡死页面
@@ -2468,23 +2972,29 @@
     });
 
     function doSave() {
+      if (state.ftp !== ftp || !screen.isConnected) return;
       var v = getValue();
       var bytes = new Blob([v]).size;
       if (bytes > 1048576) { showFtpEditorErr('内容超过 1 MiB，无法保存'); return; }
       save.disabled = true;
       save.textContent = '保存中...';
-      ftpApi('POST', '/api/sftp/edit?token=' + encodeURIComponent(state.ftp.token), { path: path, content: v })
-        .then(function () {
-          savedContent = v;
-          dirtyFlag.style.display = 'none';
-          save.textContent = '已保存';
-          setTimeout(function () { dispose(); ftpList(state.ftp ? state.ftp.cwd : '/'); }, 500);
-        })
-        .catch(function (err) {
-          showFtpEditorErr(err.message);
-          save.disabled = false;
-          save.textContent = '保存';
-        });
+      var request = ftpApi('POST', '/api/sftp/edit?token=' + encodeURIComponent(ftp.token), { path: path, content: v });
+      handleFtpResult(ftp, request, function () {
+        if (!screen.isConnected) return;
+        savedContent = v;
+        dirtyFlag.style.display = 'none';
+        save.textContent = '已保存';
+        setTimeout(function () {
+          if (state.ftp !== ftp || !screen.isConnected) return;
+          dispose();
+          ftpList(ftp.cwd);
+        }, 500);
+      }, function (msg) {
+        if (!screen.isConnected) return;
+        showFtpEditorErr(msg);
+        save.disabled = false;
+        save.textContent = '保存';
+      });
     }
     el('ftp-edit-cancel').onclick = function () {
       if (getValue() !== savedContent && !confirm('内容还没保存，关闭会丢失修改。确定关闭？')) return;
@@ -2522,20 +3032,19 @@
 
     var done = false;
     function cancel() {
-      if (done) return;
+      if (done || state.ftp !== ftp) return;
       done = true;
       renderFtp();
     }
     function commit() {
-      if (done) return;
+      if (done || state.ftp !== ftp) return;
       var newName = input.value.trim();
       if (!newName || newName === oldName) { cancel(); return; }
       if (newName.indexOf('/') >= 0) { showFtpErr('名称不能含 /'); return; }
       done = true;
       var dir = path.slice(0, path.lastIndexOf('/') + 1);
-      ftpApi('POST', '/api/sftp/rename?token=' + encodeURIComponent(state.ftp.token), { old: path, new: dir + newName })
-        .then(function () { ftpList(ftp.cwd); })
-        .catch(function (err) { showFtpErr(err.message); renderFtp(); });
+      var request = ftpApi('POST', '/api/sftp/rename?token=' + encodeURIComponent(ftp.token), { old: path, new: dir + newName });
+      handleFtpResult(ftp, request, function () { ftpList(ftp.cwd); }, function (msg) { showFtpErr(msg); renderFtp(); });
     }
     input.addEventListener('keydown', function (e) {
       if (e.key === 'Enter') { e.preventDefault(); commit(); }
@@ -2575,11 +3084,13 @@
     var div = document.createElement('div');
     div.innerHTML = html;
     app.appendChild(div.firstChild);
+    var screen = el('ftp-attrs-screen');
     var modeIn = el('ftp-attrs-mode');
     modeIn.focus(); modeIn.select();
 
-    el('ftp-attrs-cancel').addEventListener('click', function () { el('ftp-attrs-screen').remove(); });
+    el('ftp-attrs-cancel').addEventListener('click', function () { screen.remove(); });
     el('ftp-attrs-ok').addEventListener('click', function () {
+      if (state.ftp !== ftp || !screen.isConnected) return;
       var mode = modeIn.value.trim();
       var owner = el('ftp-attrs-owner').value.trim();
       var group = el('ftp-attrs-group').value.trim();
@@ -2595,12 +3106,12 @@
       if (owner || group) {
         jobs.push(ftpApi('POST', '/api/sftp/chown?token=' + encodeURIComponent(ftp.token), { path: path, owner: owner, group: group }));
       }
-      Promise.all(jobs)
-        .then(function () {
-          var sc = el('ftp-attrs-screen'); if (sc) sc.remove();
-          ftpList(ftp.cwd);
-        })
-        .catch(function (err) { showFtpAttrsErr(err.message); });
+      handleFtpResult(ftp, Promise.all(jobs), function () {
+        screen.remove();
+        ftpList(ftp.cwd);
+      }, function (msg) {
+        if (screen.isConnected) showFtpAttrsErr(msg);
+      });
     });
   }
 
@@ -2638,7 +3149,7 @@
 
   function ftpUploadFiles(files) {
     var ftp = state.ftp;
-    if (!ftp) { showFtpErr('SFTP 尚未连接，暂时无法上传文件'); return; }
+    if (!ftpReady()) { showFtpErr('SFTP 尚未连接，暂时无法上传文件'); return; }
     var dir = ftp.cwd || '/';
     Array.prototype.forEach.call(files, function (file) { uploadOneFile(file, dir); });
   }
@@ -2660,9 +3171,9 @@
     wrap.appendChild(box);
 
     var fd = new FormData();
-    fd.append('file', file);
-    fd.append('dir', dir);
     fd.append('token', ftp.token);
+    fd.append('dir', dir);
+    fd.append('file', file); // 文件放最后，网关可先验证会话再流式转发
 
     var xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/sftp/upload');
@@ -2674,7 +3185,7 @@
     });
     var finished = false;
     function done(msg, ok) {
-      if (finished) return;
+      if (finished || state.ftp !== ftp) return;
       finished = true;
       st.textContent = msg;
       if (ok) { setTimeout(function () { box.remove(); }, 1500); ftpList(ftp.cwd); }
@@ -2693,6 +3204,7 @@
 
   // 拖拽上传。只认文件拖拽,文本/链接拖进来时不拦截(不 preventDefault)。
   function bindFtpDropzone(zone) {
+    var ftp = state.ftp;
     var depth = 0;
     zone.addEventListener('dragenter', function (e) {
       if (!hasFiles(e)) return;
@@ -2712,6 +3224,7 @@
       var files = e.dataTransfer.files;
       if (!files.length) return;
       e.preventDefault();
+      if (state.ftp !== ftp) return;
       depth = 0;
       zone.classList.remove('dragover');
       ftpUploadFiles(files);
@@ -2729,6 +3242,10 @@
     if (b) { b.textContent = msg; b.style.display = 'block'; setTimeout(function () { b.style.display = 'none'; }, 5000); }
     else alert(msg);
   }
+
+  window.addEventListener('pagehide', function (event) {
+    if (!event.persisted && state.ftp) closeFtp();
+  });
 
   // ---------- 供测试切片的纯函数 ----------
 
@@ -2764,16 +3281,26 @@
   if (m) {
     try { hashConn = JSON.parse(decodeURIComponent(m[1])); } catch (e) { hashConn = null; }
   }
-  if (hashConn && hashConn.host && hashConn.user &&
-      (hashConn.authType === 'key' ? !!hashConn.privateKey : typeof hashConn.password === 'string')) {
-    var hspec = {
-      name: hashConn.name || hashConn.host,
-      host: hashConn.host, port: hashConn.port || 22, user: hashConn.user,
-      authType: hashConn.authType || 'password', command: hashConn.command || ''
-    };
-    if (hspec.authType === 'key') { hspec.privateKey = hashConn.privateKey || ''; hspec.passphrase = hashConn.passphrase || ''; }
-    else { hspec.password = hashConn.password || ''; }
-    openTerminal(hspec, { id: 'hash', authType: hspec.authType, savePass: false });
+  if (m && typeof window !== 'undefined' && window.history && window.history.replaceState) {
+    window.history.replaceState(null, '', location.pathname + location.search);
+  }
+  if (hashConn && hashConn.connId) {
+    var record = state.conns.find(function (c) { return c.id === hashConn.connId; });
+    try {
+      if (!record || record.savePass !== true) throw new Error('连接已移除或未保存凭据，请在原页面连接');
+      // 旧版链接可能附带指纹。只允许它与本机记录一致，不能用链接指定新指纹或命令。
+      if (hashConn.fingerprint !== undefined && hashConn.fingerprint !== '' &&
+          checkedFingerprint(hashConn.fingerprint) !== knownFingerprint(record)) throw new Error('链接与本地主机指纹冲突');
+      var hspec = specFromConn(record);
+      if (hspec) openTerminal(hspec, record);
+    } catch (err) { renderHome(); alert(err.message); }
+  } else if (hashConn && hashConn.host && hashConn.user && hashConn.authType !== 'key' && typeof hashConn.password === 'string') {
+    // 只兼容旧版密码链接，绝不从 URL 接收私钥。外部指纹也必须通过本机信任检查。
+    openTerminal({
+      name: hashConn.name || hashConn.host, host: hashConn.host, port: hashConn.port || 22,
+      user: hashConn.user, authType: 'password', password: hashConn.password, command: hashConn.command || '',
+      fingerprint: hashConn.fingerprint === undefined ? '' : hashConn.fingerprint
+    }, { id: 'hash', authType: 'password', savePass: false });
   } else if (new URLSearchParams(location.search).get('host')) {
     connectFromUrl(); // 快捷链接直达
   } else {

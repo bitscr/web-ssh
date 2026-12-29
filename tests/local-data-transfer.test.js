@@ -24,7 +24,9 @@ function extractLocalDataBlock() {
   const iconStart = APP_SRC.indexOf('function uiIcon(name) {');
   const iconEnd = APP_SRC.indexOf('// ---------- 渲染 ----------', iconStart);
   assert.ok(iconStart > 0 && iconEnd > iconStart, '找不到共享图标代码');
-  return APP_SRC.slice(iconStart, iconEnd) + '\n' + APP_SRC.slice(start, end) + '\n' + APP_SRC.slice(cmdStart, cmdEnd);
+  return APP_SRC.slice(APP_SRC.indexOf('function storedConn('), APP_SRC.indexOf('function persistConns(')) +
+    APP_SRC.slice(APP_SRC.indexOf('function hostIdentity('), APP_SRC.indexOf('function postSession(')) +
+    APP_SRC.slice(iconStart, iconEnd) + '\n' + APP_SRC.slice(start, end) + '\n' + APP_SRC.slice(cmdStart, cmdEnd);
 }
 
 // 最小沙箱:只提供这段代码真正用到的东西
@@ -36,6 +38,7 @@ function makeSandbox(conns, savedPasses) {
   };
 
   const store = Object.assign({}, savedPasses);
+  if (conns.length) store[LS_KEY] = JSON.stringify(conns);
   const localStorage = {
     getItem: (k) => (k in store ? store[k] : null),
     setItem: (k, v) => {
@@ -96,6 +99,7 @@ function makeSandbox(conns, savedPasses) {
   };
 
   const sandbox = {
+    LS_KEY, LS_HOST_PREFIX: 'webssh.hostkey.', clearSessionKey() {},
     state: { conns: conns },
     // 以下辅助函数在真实 app.js 里定义在代码块之外,这里按原语义镜像
     getSavedPass: (id) => (LS_PASS_PREFIX + id in store ? store[LS_PASS_PREFIX + id] : ''),
@@ -213,6 +217,16 @@ test('[导出] 私钥与口令原样导出', () => {
   const payload = JSON.parse(s.rec.blobs[0].parts.join(''));
   assert.equal(payload.conns[0].privateKey, KEY_CONN.privateKey);
   assert.equal(payload.conns[0].passphrase, KEY_CONN.passphrase);
+});
+
+test('[导出] 未勾选保存的私钥不进入备份', () => {
+  const unsaved = Object.assign({}, KEY_CONN, { savePass: false });
+  const s = run([unsaved], {});
+  s.exportLocalData();
+  const payload = JSON.parse(s.rec.blobs[0].parts.join(''));
+  assert.equal(payload.conns[0].privateKey, undefined);
+  assert.equal(payload.conns[0].passphrase, undefined);
+  assert.equal(payload.conns[0].keyName, undefined);
 });
 
 test('[导出] 下载走 blob URL,文件名带时间戳,类型为 JSON', () => {
@@ -441,7 +455,7 @@ test('[命令恢复] 连接全部已存在也能导入命令,不覆盖连接及�
   const s = runImport([PWD_CONN, KEY_CONN], { 'webssh.pass.c1': 'old-pass' },
     backup([Object.assign({}, PWD_CONN, { password: 'new-pass' }), KEY_CONN], COMMANDS));
   assert.deepEqual(JSON.parse(s.store[CMD_KEY]), COMMANDS);
-  assert.deepEqual(s.state.conns, [PWD_CONN, KEY_CONN]);
+  assert.deepEqual(JSON.parse(JSON.stringify(s.state.conns)), [PWD_CONN, KEY_CONN]);
   assert.equal(s.store['webssh.pass.c1'], 'old-pass');
   assert.equal(s.rec.persistCalls, 0);
   assert.equal(s.rec.cmdWrites, 1);

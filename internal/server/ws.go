@@ -36,8 +36,10 @@ const (
 //   - 心跳:服务端每 15s 发 WebSocket Ping,浏览器自动回 Pong;任何入站帧
 //     (含前端 "p" 心跳)都会刷新读截止时间,对端真死(断网/NAT 失效)
 //     约 105s 内被回收。
-//   - 任一方向结束(远程 shell 退出 / 浏览器断开)即整体清理并回收会话。
+//   - 断开时结束 PTY。仅有效的 AI 协作或已批准的在途命令可短暂保留底层连接。
 func Pump(ws *websocket.Conn, s *sshx.Session, reg *Registry) {
+	defer reg.release(s.Token, true)
+	defer ws.Close()
 	defer func() {
 		if err := recover(); err != nil {
 			log.Printf("[term] panic recovered: %v", err)
@@ -55,12 +57,16 @@ func Pump(ws *websocket.Conn, s *sshx.Session, reg *Registry) {
 	write := func(mt int, p []byte) error {
 		wmu.Lock()
 		defer wmu.Unlock()
+		if err := ws.SetWriteDeadline(time.Now().Add(15 * time.Second)); err != nil {
+			return err
+		}
 		return ws.WriteMessage(mt, p)
 	}
 
 	// ---- 输出泵:stdout + stderr 合并写入 WS ----
 	var wg sync.WaitGroup
 	copyDone := make(chan struct{})
+	writeFailed := make(chan struct{}, 2)
 	copyFn := func(r interface{ Read([]byte) (int, error) }) {
 		defer wg.Done()
 		buf := make([]byte, 32*1024)
@@ -69,6 +75,7 @@ func Pump(ws *websocket.Conn, s *sshx.Session, reg *Registry) {
 			if n > 0 {
 				s.Touch() // 有输出也算活跃,避免看日志/发呆被 idle 回收
 				if werr := write(websocket.TextMessage, sanitizeUTF8(buf[:n])); werr != nil {
+					writeFailed <- struct{}{}
 					return
 				}
 			}
@@ -126,19 +133,13 @@ func Pump(ws *websocket.Conn, s *sshx.Session, reg *Registry) {
 	for {
 		select {
 		case <-copyDone:
-			// 远程 shell 已退出(exit/断开)
-			reg.Remove(s.Token)
-			_ = ws.Close()
 			return
 		case <-inputDone:
-			// 浏览器断开
-			reg.Remove(s.Token)
-			_ = ws.Close()
+			return
+		case <-writeFailed:
 			return
 		case <-heartbeat.C:
 			if err := write(websocket.PingMessage, nil); err != nil {
-				reg.Remove(s.Token)
-				_ = ws.Close()
 				return
 			}
 		}

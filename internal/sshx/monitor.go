@@ -1,10 +1,12 @@
 package sshx
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -51,6 +53,7 @@ df -Pk / 2>/dev/null | awk 'NR==2{printf "__DISK__ %s %s\n", $2*1024, $3*1024}'
 // Monitor 在一条已建立的 SSH 连接上读取资源指标。
 // CPU / 网络为差分值:第一次采样只建立基线(结果为 0),之后按与前一次的差计算。
 type Monitor struct {
+	mu         sync.Mutex
 	sshClient  *ssh.Client
 	lastCPU    cpuTimes
 	lastNet    netTimes
@@ -68,39 +71,44 @@ func (s *SFTPSession) NewMonitor() *Monitor {
 	return &Monitor{sshClient: s.sshClient}
 }
 
-// run 在同一连接上开一次短命令,带超时。用完立即关闭该 channel,
-// 不影响持有中的 SFTP 会话,也不长期占用远端 shell。
-func (m *Monitor) run(cmd string) (string, error) {
-	if m == nil || m.sshClient == nil {
-		return "", errors.New("监控未绑定 SSH 连接")
+// Remote command output is untrusted. Never buffer arbitrary stdout/stderr.
+type commandOutput struct{ buf bytes.Buffer }
+
+func (out *commandOutput) Write(b []byte) (int, error) {
+	if len(b) > (64<<10)-out.buf.Len() {
+		return 0, ErrSizeLimit
 	}
-	sess, err := m.sshClient.NewSession()
+	return out.buf.Write(b)
+}
+
+func runBounded(client *ssh.Client, cmd string, timeout time.Duration) (string, error) {
+	if client == nil {
+		return "", errors.New("SSH 连接未就绪")
+	}
+	// Opening a channel can also hang. Closing the transport unblocks both
+	// channel setup and Run, including a peer which never acknowledges Close.
+	timer := time.AfterFunc(timeout, func() { _ = client.Close() })
+	defer timer.Stop()
+	sess, err := client.NewSession()
 	if err != nil {
 		return "", err
 	}
 	defer sess.Close()
-
-	type res struct {
-		out []byte
-		err error
+	var out commandOutput
+	sess.Stdout = &out
+	if err := sess.Run(cmd); err != nil {
+		return "", err
 	}
-	done := make(chan res, 1)
-	go func() {
-		b, err := sess.CombinedOutput(cmd)
-		done <- res{b, err}
-	}()
-	select {
-	case r := <-done:
-		return string(r.out), r.err
-	case <-time.After(6 * time.Second):
-		_ = sess.Close()
-		return "", errors.New("远端命令超时(6s)")
-	}
+	return out.buf.String(), nil
 }
 
-// Sample 采样一次。
+// Sample 采样一次。同一 SSH 会话只允许一个采样请求，保护差分基线。
 func (m *Monitor) Sample() (*MonSnapshot, error) {
-	out, err := m.run(probeScript)
+	if !m.mu.TryLock() {
+		return nil, errors.New("监控采样进行中")
+	}
+	defer m.mu.Unlock()
+	out, err := runBounded(m.sshClient, probeScript, 6*time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("读取远端指标失败: %v", err)
 	}

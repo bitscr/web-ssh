@@ -3,13 +3,11 @@
 package sshx
 
 import (
-	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"path"
 	"sort"
@@ -36,16 +34,17 @@ type FileInfo struct {
 // 注意:一个 ssh.Client 只能 NewClient 出一个 sftp.Client,真正调用多路复用;
 // 这里按惯例直接长期持有单一 sftp.Client。
 type SFTPSession struct {
-	Token     string
-	Spec      ConnSpec
-	sshClient *ssh.Client
-	client    *sftp.Client
-	cwd       string
-	created   time.Time
-	lastOpMu  sync.Mutex
-	lastOp    time.Time
-	closeOnce sync.Once
-	closeErr  error
+	Token       string
+	Spec        ConnSpec
+	Fingerprint string
+	sshClient   *ssh.Client
+	client      *sftp.Client
+	cwd         string
+	created     time.Time
+	lastOpMu    sync.Mutex
+	lastOp      time.Time
+	closeOnce   sync.Once
+	closeErr    error
 }
 
 // Touch 记录最近一次经过服务端的操作,供闲置会话回收器判断。
@@ -65,98 +64,48 @@ func (s *SFTPSession) LastOp() time.Time {
 // Close 幂等关闭。
 func (s *SFTPSession) Close() error {
 	s.closeOnce.Do(func() {
-		var errs []error
-		if s.client != nil {
-			if err := s.client.Close(); err != nil {
-				errs = append(errs, err)
-			}
-			s.client = nil
-		}
+		// 不改写指针：并发操作由底层客户端的 Close 唤醒，而不是读到 nil。
 		if s.sshClient != nil {
-			if err := s.sshClient.Close(); err != nil {
-				errs = append(errs, err)
-			}
-			s.sshClient = nil
+			s.closeErr = s.sshClient.Close()
 		}
-		if len(errs) > 0 {
-			s.closeErr = errors.Join(errs...)
+		if s.client != nil {
+			_ = s.client.Close()
 		}
 	})
 	return s.closeErr
 }
 
-// dialSSHClient 复用 ConnSpec 的认证配置拨号(与 Dial 同一套密钥逻辑)。
-// 抽出来免得两处维护;主键认证、TOFU 指纹校验都在这里。
-func dialSSHClient(spec ConnSpec) (*ssh.Client, error) {
-	var auths []ssh.AuthMethod
-	switch spec.AuthType {
-	case "", "password":
-		auths = append(auths, ssh.Password(spec.Password))
-		auths = append(auths, ssh.KeyboardInteractive(
-			func(user, instruction string, questions []string, echos []bool) ([]string, error) {
-				answers := make([]string, len(questions))
-				for i := range answers {
-					answers[i] = spec.Password
-				}
-				return answers, nil
-			}))
-	case "key":
-		var signer ssh.Signer
-		var err error
-		if spec.Passphrase != "" {
-			signer, err = ssh.ParsePrivateKeyWithPassphrase([]byte(spec.PrivateKey), []byte(spec.Passphrase))
-		} else {
-			signer, err = ssh.ParsePrivateKey([]byte(spec.PrivateKey))
-		}
-		if err != nil {
-			return nil, fmt.Errorf("私钥解析失败: %v", err)
-		}
-		auths = append(auths, ssh.PublicKeys(signer))
-	default:
-		return nil, errors.New("未知认证方式")
-	}
-
-	cfg := &ssh.ClientConfig{
-		User:    spec.User,
-		Auth:    auths,
-		Timeout: 6 * time.Second,
-		HostKeyCallback: func(host string, remote net.Addr, key ssh.PublicKey) error {
-			fp := ssh.FingerprintSHA256(key)
-			if spec.Fingerprint != "" {
-				if fp != spec.Fingerprint {
-					return fmt.Errorf("主机密钥不匹配:服务器 %s ≠ 已保存 %s(可能被中间人攻击,或服务器重装系统)", fp, spec.Fingerprint)
-				}
-				return nil
-			}
-			return nil // TOFU:首连捕获,由上层记录
-		},
-	}
-	return ssh.Dial("tcp", spec.addr(), cfg)
-}
-
-// NewSFTP 建立 SFTP 会话:先 SSH 拨号,再开 sftp 通道。
+// NewSFTP 完成同一套指纹校验，再启动 SFTP 子系统。
 func NewSFTP(spec ConnSpec) (*SFTPSession, error) {
-	sc, err := dialSSHClient(spec)
+	sc, raw, fingerprint, err := dialSSHClient(spec)
 	if err != nil {
 		return nil, err
 	}
 	fc, err := sftp.NewClient(sc)
 	if err != nil {
 		sc.Close()
-		return nil, fmt.Errorf("SFTP 初始化失败: %v", err)
+		return nil, fmt.Errorf("SFTP 初始化失败: %w", err)
 	}
-	if cwd, err := fc.Getwd(); err == nil {
-		return &SFTPSession{
-			Token:     NewToken(),
-			Spec:      spec,
-			sshClient: sc,
-			client:    fc,
-			cwd:       cwd,
-			created:   time.Now(),
-		}, nil
+	cwd, err := fc.Getwd()
+	if err == nil {
+		err = raw.SetDeadline(time.Time{})
 	}
-	return nil, fmt.Errorf("读取初始目录失败: %v", err)
+	if err != nil {
+		_ = sc.Close()
+		_ = fc.Close()
+		return nil, fmt.Errorf("读取初始目录失败: %w", err)
+	}
+	now := time.Now()
+	return &SFTPSession{
+		Token: NewToken(), Spec: spec.metadata(fingerprint), Fingerprint: fingerprint,
+		sshClient: sc, client: fc, cwd: cwd, created: now, lastOp: now,
+	}, nil
 }
+
+// Wait returns when the remote SFTP subsystem or the SSH transport exits.
+func (s *SFTPSession) Wait() { _ = s.client.Wait() }
+
+func (s *SFTPSession) Created() time.Time { return s.created }
 
 // resolve 解析可能为相对路径的请求为绝对路径(防路径穿越)。
 func (s *SFTPSession) resolve(p string) string {
@@ -291,26 +240,11 @@ func (s *SFTPSession) lookupIDs(owner, group string) (int, int, error) {
 		if val == "" {
 			return -1, nil
 		}
-		session, err := s.sshClient.NewSession()
+		result, err := runBounded(s.sshClient, "id -"+arg+" "+shellQuote(val), 3*time.Second)
 		if err != nil {
-			return 0, err
+			return 0, fmt.Errorf("用户/组 %q 解析失败: %w", val, err)
 		}
-		defer session.Close()
-		session.Stderr = nil
-		done := make(chan error, 1)
-		var outBuf bytes.Buffer
-		session.Stdout = &outBuf
-		go func() { done <- session.Run("id -" + arg + " " + shellQuote(val)) }()
-		select {
-		case err := <-done:
-			if err != nil {
-				return 0, fmt.Errorf("用户/组 %q 不存在或解析失败", val)
-			}
-		case <-time.After(3 * time.Second):
-			session.Close()
-			return 0, fmt.Errorf("解析用户/组 %q 超时", val)
-		}
-		out := strings.TrimSpace(outBuf.String())
+		out := strings.TrimSpace(result)
 		n, err := strconv.Atoi(out)
 		if err != nil || n < 0 {
 			return 0, fmt.Errorf("用户/组 %q 解析结果异常", val)
@@ -350,7 +284,11 @@ func (s *SFTPSession) ReadFile(p string) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
-	return io.ReadAll(f)
+	data, err := io.ReadAll(io.LimitReader(f, MaxEditBytes+1))
+	if len(data) > MaxEditBytes {
+		return nil, ErrSizeLimit
+	}
+	return data, err
 }
 
 // WriteFile 整体写入(小文件场景)。权限默认 0644。
@@ -420,17 +358,66 @@ func (s *SFTPSession) AtomicWriteFile(p string, data []byte) error {
 	return nil
 }
 
-// StreamUpload 流式写入远程文件(大文件上传)。返回已写字节数。
-func (s *SFTPSession) StreamUpload(p string, r io.Reader) (int64, error) {
-	abs := s.resolve(p)
-	f, err := s.client.Create(abs)
-	if err != nil {
-		return 0, err
+const (
+	MaxEditBytes     = 1 << 20
+	MaxUploadBytes   = 512 << 20
+	MaxDownloadBytes = 1 << 30
+)
+
+var ErrSizeLimit = errors.New("文件超过大小限制")
+
+// CopyLimited never writes the overflow byte, even if Stat was stale or the
+// remote file is a stream. An exact-size source must end at the boundary.
+func CopyLimited(dst io.Writer, src io.Reader, limit int64) (int64, error) {
+	n, err := io.Copy(dst, io.LimitReader(src, limit))
+	if err != nil || n < limit {
+		return n, err
 	}
-	defer f.Close()
-	n, err := io.Copy(f, r)
+	var probe [1]byte
+	_, err = io.ReadFull(src, probe[:])
+	if err == io.EOF {
+		return n, nil
+	}
 	if err != nil {
 		return n, err
 	}
-	return n, f.Chmod(0o644)
+	return n, ErrSizeLimit
+}
+
+// StreamUpload commits only a complete file, cleaning up the temporary file
+// on oversize, multipart errors or interrupted transfers.
+func (s *SFTPSession) StreamUpload(p string, r io.Reader) (int64, error) {
+	abs := s.resolve(p)
+	random := make([]byte, 8)
+	if _, err := rand.Read(random); err != nil {
+		return 0, fmt.Errorf("生成临时文件名失败: %w", err)
+	}
+	tmp := path.Join(path.Dir(abs), "."+path.Base(abs)+".webssh-upload-"+hex.EncodeToString(random))
+	f, err := s.client.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+	if err != nil {
+		return 0, err
+	}
+	keepTemp := true
+	defer func() {
+		if keepTemp {
+			_ = s.client.Remove(tmp)
+		}
+	}()
+
+	n, copyErr := CopyLimited(f, r, MaxUploadBytes)
+	closeErr := f.Close()
+	if copyErr != nil {
+		return n, copyErr
+	}
+	if closeErr != nil {
+		return n, closeErr
+	}
+	if err := s.client.Chmod(tmp, 0o644); err != nil {
+		return n, err
+	}
+	if err := s.client.PosixRename(tmp, abs); err != nil {
+		return n, fmt.Errorf("替换上传目标失败: %w", err)
+	}
+	keepTemp = false
+	return n, nil
 }

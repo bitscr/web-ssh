@@ -1,4 +1,4 @@
-// Package sshx 负责 SSH 侧:拨号、主机密钥校验(TOFU)、PTY 会话管理。
+// Package sshx 负责 SSH 侧:拨号、主机密钥校验、PTY 会话管理。
 // WebSocket 泵在 server 层驱动,这里只暴露纯 SSH 流,职责单一。
 package sshx
 
@@ -26,7 +26,7 @@ type ConnSpec struct {
 	Password    string `json:"password,omitempty"`
 	PrivateKey  string `json:"privateKey,omitempty"`
 	Passphrase  string `json:"passphrase,omitempty"`
-	Fingerprint string `json:"fingerprint,omitempty"` // sha256 主机指纹;空则 TOFU 首连捕获
+	Fingerprint string `json:"fingerprint,omitempty"` // SHA256: 主机指纹;空则中止握手并要求核对
 	Command     string `json:"command,omitempty"`     // 连接后自动执行(前端在 WS 建立后单独发送)
 }
 
@@ -41,6 +41,7 @@ func (c *ConnSpec) addr() string {
 // Session 一条活跃的 SSH 会话。只关心 SSH 侧;WS 泵由 server 层驱动。
 type Session struct {
 	Token       string
+	ReviewKey   string `json:"-"` // Independent of the token used in the WebSocket URL.
 	Spec        ConnSpec
 	Client      *ssh.Client
 	SSHSess     *ssh.Session
@@ -56,6 +57,34 @@ type Session struct {
 	lastSeen time.Time
 	started  time.Time
 	closed   bool
+	attached bool
+}
+
+// TryAttach reserves the sole WebSocket reader/writer for this PTY.
+func (s *Session) TryAttach() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.attached {
+		return false
+	}
+	s.attached = true
+	return true
+}
+
+// HasAttached stays true while the verified transport is leased after a PTY
+// disconnect. It never permits a second WebSocket to attach.
+func (s *Session) HasAttached() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.attached && !s.closed
+}
+
+// An authenticated terminal should attach promptly. A lost HTTP response or
+// blocked WebSocket upgrade must not hold its slot for the full idle timeout.
+func (s *Session) AwaitingAttach(now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.attached && now.Sub(s.started) >= time.Minute
 }
 
 func (s *Session) Touch() {
@@ -100,14 +129,13 @@ func (s *Session) Close() {
 	s.closed = true
 	s.mu.Unlock()
 
-	if s.Stdin != nil {
-		s.Stdin.Close()
+	// Close the transport first. StdinPipe is the SSH channel, not a separate
+	// descriptor: calling CloseWrite concurrently with the input pump races Write.
+	if s.Client != nil {
+		_ = s.Client.Close()
 	}
 	if s.SSHSess != nil {
-		s.SSHSess.Close()
-	}
-	if s.Client != nil {
-		s.Client.Close()
+		_ = s.SSHSess.Close()
 	}
 }
 
@@ -134,12 +162,15 @@ func NewToken() string {
 	return hex.EncodeToString(b)
 }
 
-// Dial 建立 SSH 连接并拉起交互 shell。
-//   - 主机密钥:spec.Fingerprint 非空则严格比对,不符即拒绝(防中间人);
-//     为空则 TOFU——首连捕获并返回指纹,由前端随连接保存,后续复用。
-//   - 认证:password 同时自动应答 keyboard-interactive;key 支持带口令的私钥。
-//   - 超时 6 秒快速失败,UI 无需等待。
-func Dial(spec ConnSpec, idle, lifetime time.Duration) (*Session, error) {
+// 一次截止时间覆盖 TCP、密钥交换、认证以及后续的 PTY/SFTP 初始化。
+// ssh.ClientConfig.Timeout 单独使用时只限制 TCP 拨号。
+const setupTimeout = 6 * time.Second
+
+func dialSSHClient(spec ConnSpec) (*ssh.Client, net.Conn, string, error) {
+	check, fp, err := makeHostKeyCallback(spec, nil)
+	if err != nil {
+		return nil, nil, "", err
+	}
 	var auths []ssh.AuthMethod
 
 	switch spec.AuthType {
@@ -162,65 +193,66 @@ func Dial(spec ConnSpec, idle, lifetime time.Duration) (*Session, error) {
 			signer, err = ssh.ParsePrivateKey([]byte(spec.PrivateKey))
 		}
 		if err != nil {
-			return nil, fmt.Errorf("私钥解析失败: %v", err)
+			return nil, nil, "", fmt.Errorf("私钥解析失败: %v", err)
 		}
 		auths = append(auths, ssh.PublicKeys(signer))
 	default:
-		return nil, errors.New("未知认证方式")
+		return nil, nil, "", errors.New("未知认证方式")
 	}
 
-	var captured ssh.PublicKey
-	cfg := &ssh.ClientConfig{
-		User:    spec.User,
-		Auth:    auths,
-		Timeout: 6 * time.Second,
-		HostKeyCallback: func(host string, remote net.Addr, key ssh.PublicKey) error {
-			fp := ssh.FingerprintSHA256(key)
-			if spec.Fingerprint != "" {
-				if fp != spec.Fingerprint {
-					return fmt.Errorf("主机密钥不匹配:服务器 %s ≠ 已保存 %s(可能被中间人攻击,或服务器重装系统)", fp, spec.Fingerprint)
-				}
-				return nil
-			}
-			captured = key
-			return nil
-		},
+	cfg := &ssh.ClientConfig{User: spec.User, Auth: auths, HostKeyCallback: check}
+	deadline := time.Now().Add(setupTimeout)
+	dialer := net.Dialer{Deadline: deadline}
+	raw, err := dialer.Dial("tcp", spec.addr())
+	if err != nil {
+		return nil, nil, "", err
 	}
+	if err := raw.SetDeadline(deadline); err != nil {
+		raw.Close()
+		return nil, nil, "", err
+	}
+	conn, chans, requests, err := ssh.NewClientConn(raw, spec.addr(), cfg)
+	if err != nil {
+		raw.Close()
+		return nil, nil, "", err
+	}
+	return ssh.NewClient(conn, chans, requests), raw, fp, nil
+}
 
-	client, err := ssh.Dial("tcp", spec.addr(), cfg)
+// 认证完成后，注册表只需保留目标元数据。
+func (c ConnSpec) metadata(fp string) ConnSpec {
+	c.Fingerprint = fp
+	c.Password, c.PrivateKey, c.Passphrase = "", "", ""
+	return c
+}
+
+// Dial 建立 SSH 连接并拉起交互 shell。
+func Dial(spec ConnSpec, idle, lifetime time.Duration) (*Session, error) {
+	client, raw, fp, err := dialSSHClient(spec)
 	if err != nil {
 		return nil, err
 	}
-
-	fp := spec.Fingerprint
-	if fp == "" && captured != nil {
-		fp = ssh.FingerprintSHA256(captured)
-	}
-
+	ready := false
+	defer func() {
+		if !ready {
+			_ = client.Close()
+		}
+	}()
 	ss, err := client.NewSession()
 	if err != nil {
-		client.Close()
 		return nil, err
 	}
 
 	stdin, err := ss.StdinPipe()
 	if err != nil {
-		ss.Close()
-		client.Close()
 		return nil, err
 	}
 	stdout, err := ss.StdoutPipe()
 	if err != nil {
-		stdin.Close()
-		ss.Close()
-		client.Close()
 		return nil, err
 	}
 	stderr, err := ss.StderrPipe()
 	if err != nil {
-		stdin.Close()
-		ss.Close()
-		client.Close()
 		return nil, err
 	}
 
@@ -230,22 +262,21 @@ func Dial(spec ConnSpec, idle, lifetime time.Duration) (*Session, error) {
 		ssh.TTY_OP_OSPEED: 14400,
 	}
 	if err := ss.RequestPty("xterm-256color", 35, 150, modes); err != nil {
-		stdin.Close()
-		ss.Close()
-		client.Close()
 		return nil, fmt.Errorf("请求 PTY 失败: %v", err)
 	}
 	if err := ss.Shell(); err != nil {
-		stdin.Close()
-		ss.Close()
-		client.Close()
 		return nil, fmt.Errorf("启动 shell 失败: %v", err)
 	}
 
+	if err := raw.SetDeadline(time.Time{}); err != nil {
+		return nil, err
+	}
+	ready = true
 	now := time.Now()
 	return &Session{
+		ReviewKey:   NewToken(),
 		Token:       NewToken(),
-		Spec:        spec,
+		Spec:        spec.metadata(fp),
 		Client:      client,
 		SSHSess:     ss,
 		Stdin:       stdin,

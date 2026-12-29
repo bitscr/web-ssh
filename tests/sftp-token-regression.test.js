@@ -7,14 +7,14 @@ const appSource = fs.readFileSync('assets/js/app.js', 'utf8');
 test('SFTP 删除请求通过查询参数发送 token', () => {
   assert.match(
     appSource,
-    /ftpApi\('POST', '\/api\/sftp\/delete\?token=' \+ encodeURIComponent\(state\.ftp\.token\), \{ path: path \}\)/
+    /ftpApi\('POST', '\/api\/sftp\/delete\?token=' \+ encodeURIComponent\(ftp\.token\), \{ path: path \}\)/
   );
 });
 
 test('SFTP 重命名请求通过查询参数发送 token', () => {
   assert.match(
     appSource,
-    /ftpApi\('POST', '\/api\/sftp\/rename\?token=' \+ encodeURIComponent\(state\.ftp\.token\), \{ old: path, new: dir \+ newName \}\)/
+    /ftpApi\('POST', '\/api\/sftp\/rename\?token=' \+ encodeURIComponent\(ftp\.token\), \{ old: path, new: dir \+ newName \}\)/
   );
 });
 

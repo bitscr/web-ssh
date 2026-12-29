@@ -11,7 +11,7 @@ import (
 // 目录下载的安全边界:超过任一上限即中止,避免一次点错把整块磁盘读出来。
 const (
 	maxArchiveFiles = 2000
-	maxArchiveBytes = 1 << 30 // 1 GiB 未压缩总量
+	maxArchiveBytes = MaxDownloadBytes // 1 GiB 未压缩总量
 	maxArchiveDepth = 64
 )
 
@@ -19,9 +19,12 @@ const (
 // 返回打包的文件数与未压缩总字节数。
 func (s *SFTPSession) WriteZip(p string, w io.Writer) (int, int64, error) {
 	abs := s.resolve(p)
-	fi, err := s.client.Stat(abs)
+	fi, err := s.client.Lstat(abs)
 	if err != nil {
 		return 0, 0, err
+	}
+	if !fi.IsDir() && !fi.Mode().IsRegular() {
+		return 0, 0, fmt.Errorf("只支持打包目录或普通文件")
 	}
 	zw := zip.NewWriter(w)
 	base := path.Base(abs)
@@ -33,7 +36,7 @@ func (s *SFTPSession) WriteZip(p string, w io.Writer) (int, int64, error) {
 		if count >= maxArchiveFiles {
 			return fmt.Errorf("文件数超过 %d 个,已中止", maxArchiveFiles)
 		}
-		if total+info.Size() > maxArchiveBytes {
+		if info.Size() < 0 || info.Size() > maxArchiveBytes-total {
 			return fmt.Errorf("未压缩总量超过 %d GiB,已中止", maxArchiveBytes>>30)
 		}
 		f, err := s.client.Open(remote)
@@ -51,7 +54,7 @@ func (s *SFTPSession) WriteZip(p string, w io.Writer) (int, int64, error) {
 		if err != nil {
 			return err
 		}
-		n, err := io.Copy(entry, f)
+		n, err := CopyLimited(entry, f, maxArchiveBytes-total)
 		if err != nil {
 			return err
 		}
@@ -60,6 +63,7 @@ func (s *SFTPSession) WriteZip(p string, w io.Writer) (int, int64, error) {
 		return nil
 	}
 
+	visited := 0
 	var walk func(remote, name string, depth int) error
 	walk = func(remote, name string, depth int) error {
 		if depth > maxArchiveDepth {
@@ -70,6 +74,10 @@ func (s *SFTPSession) WriteZip(p string, w io.Writer) (int, int64, error) {
 			return err
 		}
 		for _, e := range entries {
+			visited++
+			if visited > searchMaxVisited {
+				return fmt.Errorf("目录条目超过 %d 个", searchMaxVisited)
+			}
 			child := path.Join(remote, e.Name())
 			childName := name + "/" + e.Name()
 			if e.IsDir() && e.Mode()&os.ModeSymlink == 0 {
@@ -78,7 +86,10 @@ func (s *SFTPSession) WriteZip(p string, w io.Writer) (int, int64, error) {
 				}
 				continue
 			}
-			// 符号链接按链接本身打包,不跟随,避免把外部内容打进来
+			// Open 会跟随符号链接；跳过链接和设备等非普通文件。
+			if !e.Mode().IsRegular() {
+				continue
+			}
 			if err := addFile(child, childName, e); err != nil {
 				return err
 			}

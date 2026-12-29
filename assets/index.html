@@ -5,14 +5,64 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Web SSH</title>
 <link rel="stylesheet" href="/assets/vendor/xterm.css?v=1">
-<link rel="stylesheet" href="/assets/css/app.css?v=35">
+<link rel="stylesheet" href="/assets/css/app.css?v=38">
 </head>
 <body>
 <div id="app"></div>
+<dialog id="ai-manager" aria-labelledby="ai-manager-title">
+  <header><h2 id="ai-manager-title">AI 授权管理</h2><button class="btn sm" id="ai-manager-close" autofocus>关闭</button></header>
+  <p>管理此浏览器创建的有效链接，无需重连终端。延长不改变权限；撤销会阻止后续访问，但不会停止已批准的命令。</p>
+  <div class="ai-row"><span role="status" id="ai-manager-note"></span><button class="btn sm" id="ai-manager-refresh">刷新</button></div>
+  <div id="ai-manager-list"></div>
+  <p>请勿清除本站 Cookie。页面重开后只能管理有效期和撤销，配对与逐条审批仍需保留原页面。</p>
+</dialog>
+<dialog id="ai-dialog" aria-labelledby="ai-title">
+  <header><h2 id="ai-title">AI 协作</h2><div class="ai-row"><button class="btn sm" id="ai-manage-all">管理全部授权</button><button class="btn sm" id="ai-hide" autofocus>收起</button></div></header>
+  <p id="ai-target"></p>
+  <p>把链接发给能访问本站的 AI。终端掉线不影响已批准的命令。请保留此页面，网络恢复后可继续审批。</p>
+  <div id="ai-start">
+    <div class="field">
+      <label for="ai-access">授权方式</label>
+      <select id="ai-access" autocomplete="off">
+        <option value="review">逐条审批</option>
+        <option value="checks">预批三条只读检查</option>
+        <option value="pair">会话授权 · 当前 SSH 账号全部权限</option>
+      </select>
+      <p id="ai-access-hint"></p>
+    </div>
+    <button class="btn primary" id="ai-create">生成链接 · 30 分钟</button>
+  </div>
+  <div id="ai-live" hidden>
+    <p id="ai-mode"></p>
+    <div class="field">
+      <label for="ai-url" id="ai-expiry">协作链接</label>
+      <div class="ai-row"><input id="ai-url" type="text" autocomplete="off" readonly><button class="btn primary" id="ai-copy">复制链接</button></div>
+      <div class="hint">关闭终端或网页不会撤销。可回首页「AI 授权管理」继续管理。</div>
+    </div>
+    <div class="ai-row"><button class="btn sm" id="ai-extend">延长 30 分钟</button><button class="btn sm danger" id="ai-revoke">撤销链接</button></div>
+    <div class="ai-deadline" id="ai-extension-note" role="status"></div>
+    <section aria-live="polite">
+      <strong id="ai-status"></strong>
+      <pre id="ai-command" hidden></pre>
+      <pre id="ai-output" hidden></pre>
+    </section>
+    <div id="ai-review" hidden>
+      <p id="ai-single-warning">请核对完整命令。批准后将以当前用户权限执行，并把输出发给提交者。不要批准可能泄露凭据或用途不明的命令。</p>
+      <div id="ai-pair-review" class="field" hidden>
+        <p>仅输入你正在使用的 AI 从配对响应中取得的 8 位配对码。授权后，它可直接读取敏感文件、修改系统或删除数据，即使你已离线。</p>
+        <label for="ai-pair-code">AI 返回的配对码</label>
+        <input type="text" id="ai-pair-code" maxlength="8" spellcheck="false" autocomplete="off" placeholder="8 位字母和数字">
+      </div>
+      <div class="ai-row"><button class="btn" id="ai-reject">拒绝</button><button class="btn primary" id="ai-approve">执行并回传结果</button><button class="btn danger" id="ai-grant" hidden>授权本次 AI 会话</button></div>
+    </div>
+    <details id="ai-history" hidden><summary>最近执行的命令（最多 10 条）</summary><pre id="ai-recent"></pre></details>
+  </div>
+  <p role="alert" id="ai-error" hidden></p>
+</dialog>
 <script src="/assets/vendor/xterm.js?v=1"></script>
 <script src="/assets/vendor/xterm-addon-fit.js?v=1"></script>
 <script src="/assets/vendor/xterm-addon-search.js?v=1"></script>
 <script src="/assets/js/password-visibility.js?v=1"></script>
-<script src="/assets/js/app.js?v=37"></script>
+<script src="/assets/js/app.js?v=43"></script>
 </body>
 </html>
