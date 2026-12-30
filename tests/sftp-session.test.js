@@ -39,6 +39,7 @@ function workbench(desktop = true) {
   node('wb-resbar').style.display = 'none';
   for (const id of ['ftp-body', 'ftp-dropzone', 'ftp-path', 'ftp-fileinput']) node(id);
   const sb = {
+    AbortController, setTimeout, clearTimeout,
     document, window: Object.assign(new EventTarget(), { innerWidth: desktop ? 1200 : 600 }),
     localStorage: { getItem: () => null }, Blob, confirm: () => true,
     setInterval(fn) { timers.add(fn); return fn; }, clearInterval(fn) { timers.delete(fn); },

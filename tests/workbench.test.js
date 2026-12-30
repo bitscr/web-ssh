@@ -359,11 +359,12 @@ test('重开文件弹窗复用 SFTP 会话并显示原目录，退出工作台�
   assert.strictEqual(sb.state.ftp, null);
 });
 
-test('断线后回车在原终端重连：保留输出、失败可重试、输入和尺寸只发往新连接', async () => {
-  const requests = [], sockets = [];
+async function terminalWorkbench(failSecond = false) {
+  const requests = [], sockets = [], released = [], deadlines = new Map();
   const tick = () => new Promise(resolve => setImmediate(resolve));
   let label;
   class Socket {
+    static CONNECTING = 0;
     static OPEN = 1;
     constructor(url) { this.url = url; this.readyState = 0; this.sent = []; sockets.push(this); }
     send(data) { this.sent.push(data); }
@@ -385,11 +386,15 @@ test('断线后回车在原终端重连：保留输出、失败可重试、输�
     window: { innerWidth: 600 }, esc: String, attachClipboardHandlers() {}, refreshMonitor() {},
     refitActiveTerminal: () => sb.activeTab().fitHandler(), setStatus: msg => { label = msg; },
     WebSocket: Socket, Terminal: Term, FitAddon: { FitAddon: class { fit() {} } }, Blob,
+    AbortController,
+    setTimeout(fn, ms) { deadlines.set(fn, ms); return fn; },
+    clearTimeout(fn) { deadlines.delete(fn); },
     setInterval() {}, clearInterval() {}, location: { protocol: 'http:', host: 'local.test' },
     parseApiResponse: r => r, fetch: async (url, opts) => {
+      if (url === '/api/session/close') { released.push(JSON.parse(opts.body).token); return; }
       assert.equal(url, '/api/session');
       requests.push(JSON.parse(opts.body));
-      return requests.length === 2 ? { ok: false, j: { error: 'offline' } } : { ok: true, j: { token: 't' + requests.length, fingerprint } };
+      return failSecond && requests.length === 2 ? { ok: false, j: { error: 'offline' } } : { ok: true, j: { token: 't' + requests.length, fingerprint } };
     }
   });
   sb.localStorage.setItem(sb.LS_HOST_PREFIX + sb.hostIdentity({ host: 'host.test' }), fingerprint);
@@ -398,15 +403,28 @@ test('断线后回车在原终端重连：保留输出、失败可重试、输�
   await tick();
   const first = sockets[0];
   first.open();
+  async function expire() {
+    assert.equal(deadlines.size, 1, '只应有当前连接阶段的一个超时计时器');
+    const [[fn, ms]] = deadlines;
+    assert.equal(ms, 15000);
+    deadlines.delete(fn);
+    fn();
+    await tick();
+  }
+  return { sb, tab, term, spec, first, sockets, requests, released, deadlines, tick, expire, label: () => label };
+}
+
+test('断线后回车在原终端重连：保留输出、失败可重试、输入和尺寸只发往新连接', async () => {
+  const { sb, tab, term, spec, first, sockets, requests, label, tick } = await terminalWorkbench(true);
   first.onmessage({ data: '旧输出' });
   term.input('p'); term.input('\r');
   first.close();
   sb.activateTab(tab.id);
-  assert.match(label, /连接已断开.*按回车重连/);
+  assert.match(label(), /连接已断开.*按回车重连/);
   term.input('x'); term.input('\r'); term.input('\r');
   assert.equal(requests.length, 2);
   await tick();
-  assert.match(label, /offline.*按回车重连/);
+  assert.match(label(), /offline.*按回车重连/);
   term.input('\r');
   await tick();
   term.input('\r'); // WebSocket 正在握手,也不能重复创建会话
@@ -420,7 +438,89 @@ test('断线后回车在原终端重连：保留输出、失败可重试、输�
   assert.match(term.output, /旧输出\s+新输出/);
   assert.deepStrictEqual(first.sent, ['r:24:80', 'p', '\r']);
   assert.deepStrictEqual(second.sent, ['r:24:80', 'p', '\r', 'r:24:80']);
-  assert.match(label, /已连接 host\.test/);
+  assert.match(label(), /已连接 host\.test/);
+});
+
+test('回车重连：已固定指纹不排队等首次确认锁，但仍拒绝冲突指纹', async () => {
+  const { sb, tab, first, term, tick, sockets, requests, label } = await terminalWorkbench();
+  first.close();
+  sb.navigator = { locks: { request() { assert.fail('重连不应等待其他窗口的首次确认'); } } };
+  term.input('\r');
+  await tick();
+  assert.equal(sockets.length, 2);
+  sockets[1].open();
+  sockets[1].close();
+  sb.localStorage.setItem(sb.LS_HOST_PREFIX + sb.hostIdentity(tab.spec), 'SHA256:' + 'E'.repeat(43));
+  term.input('\r');
+  await tick();
+  assert.match(label(), /指纹冲突.*按回车重连/);
+  assert.equal(requests.length, 2);
+});
+
+test('回车重连：网关响应体卡住时中止请求，下一次回车可以连接', async () => {
+  const { sb, first, term, sockets, tick, expire, label, deadlines } = await terminalWorkbench();
+  first.close();
+  let signal;
+  const normalFetch = sb.fetch;
+  sb.fetch = async (_, opts) => { signal = opts.signal; return {}; };
+  sb.parseApiResponse = () => new Promise((_, reject) => {
+    signal?.addEventListener('abort', () => reject(signal.reason));
+  });
+  term.input('\r');
+  await tick();
+  assert.match(label(), /正在建立 SSH 会话/);
+  await expire();
+  assert.equal(signal.aborted, true);
+  assert.match(label(), /会话.*超时.*按回车重连/);
+  sb.fetch = normalFetch;
+  sb.parseApiResponse = r => r;
+  term.input('\r');
+  await tick();
+  sockets.at(-1).open();
+  assert.match(label(), /已连接/);
+  assert.equal(deadlines.size, 0);
+});
+
+test('回车重连：WebSocket 握手超时释放未挂接的会话，迟到事件不能影响新连接', async () => {
+  const { first, term, tab, sockets, tick, expire, label, released, deadlines } = await terminalWorkbench();
+  first.close();
+  term.input('\r');
+  await tick();
+  assert.match(label(), /WebSocket/);
+  const stalled = sockets.at(-1), pendingSession = tab.sess;
+  await expire();
+  assert.equal(stalled.readyState, 3);
+  assert.deepEqual(released, [pendingSession.token]);
+  assert.match(label(), /WebSocket.*超时.*按回车重连/);
+  term.input('\r');
+  await tick();
+  const current = sockets.at(-1);
+  current.open();
+  stalled.open(); stalled.onmessage({ data: '过期输出' }); stalled.onerror(); stalled.close();
+  term.input('x');
+  assert.doesNotMatch(term.output, /过期输出/);
+  assert.deepEqual(stalled.sent, []);
+  assert.deepEqual(current.sent, ['r:24:80', 'x']);
+  assert.match(label(), /已连接/);
+  assert.deepEqual(released, [pendingSession.token]);
+  assert.equal(deadlines.size, 0);
+});
+
+test('回车重连：握手错误不等 close 事件即可重试，原有连接不被主动撤销', async () => {
+  const { first, term, tab, sockets, tick, label, released, deadlines } = await terminalWorkbench();
+  first.onerror();
+  assert.deepEqual(released, []);
+  term.input('\r');
+  await tick();
+  const pending = tab.sess;
+  sockets[1].onerror();
+  assert.match(label(), /WebSocket 握手失败.*按回车重连/);
+  assert.deepEqual(released, [pending.token]);
+  assert.equal(deadlines.size, 0);
+  term.input('\r');
+  await tick();
+  sockets[2].open();
+  assert.match(label(), /已连接/);
 });
 
 // ---------- 对齐 komari 的终端剪贴板语义 ----------
@@ -1128,6 +1228,7 @@ for (const authType of ['password', 'key']) {
     const requests = [];
     let opened;
     const sb = run(storageCode + slice('function hostIdentity(', 'function openEditor(id) {'), {
+      AbortController, setTimeout, clearTimeout,
       LS_KEY: 'webssh.conns.v1', LS_HOST_PREFIX: 'webssh.hostkey.', LS_PASS_PREFIX: 'webssh.pass.',
       localStorage: memoryStorage(), sessionPwdMap: {}, state: { conns: [] }, uid: () => 'c1',
       el: id => fields[id], showErr: (_, msg) => assert.fail(msg), confirm: () => true,

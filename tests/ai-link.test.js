@@ -74,6 +74,43 @@ test('AI 链接只由已验证终端显式生成，不带原页面的参数、�
   assert.equal(tab.ai.session, null);
 });
 
+test('复制提示词只包含一句说明和当前链接，不要求填写任务，也不带授权或终端信息', async () => {
+  for (const mode of [{}, { checks: true }, { pairMode: true }, { pairMode: true, paired: true }]) {
+    const { sb, tab, nodes, requests, copied } = workbench();
+    assert.equal(nodes['ai-task'], undefined);
+    sb.openAI();
+    const copy = nodes['ai-copy-prompt'];
+    await copy.onclick();
+    assert.equal(copied.length, 0);
+    sb.reply = () => ({ link, expires: expiry, ...mode });
+    await sb.aiAction(tab, 'create');
+    const expected = '这是我的 VPS 协作链接，你可以通过这个网页连接并操作 VPS：\nhttps://gateway.test/ai/' + link;
+    assert.equal(nodes['ai-prompt'].value, expected);
+    await copy.onclick();
+    assert.deepEqual(copied, [expected]);
+    assert.equal(requests.length, 1);
+    nodes['ai-hide'].onclick();
+    assert.equal(nodes['ai-prompt'].value, '');
+    sb.openAI();
+    assert.equal(nodes['ai-prompt'].value, expected);
+    await sb.aiAction(tab, 'revoke');
+    assert.equal(nodes['ai-prompt'].value, '');
+  }
+});
+
+test('剪贴板被拒绝时自动选中完整提示词，方便手动复制', async () => {
+  const { sb, tab, nodes } = workbench();
+  sb.openAI();
+  await sb.aiAction(tab, 'create');
+  sb.navigator.clipboard.writeText = async () => { throw new Error('denied'); };
+  let selected = false;
+  nodes['ai-prompt'].focus = () => {};
+  nodes['ai-prompt'].select = () => { selected = true; };
+  await nodes['ai-copy-prompt'].onclick();
+  assert.ok(selected);
+  assert.equal(nodes['ai-copy-prompt'].textContent, '请手动复制');
+});
+
 test('浏览器网络恢复时仍用原审批会话；离线、重连和迟到的轮询不改变审批目标', async () => {
   const { sb, nodes, tab, requests, timers } = workbench();
   sb.openAI(); nodes['ai-access'].value = 'checks';
@@ -126,6 +163,7 @@ test('协作链接到期停止轮询并清除旧命令、链接和审批操作',
   sb.reply = () => ({ status: 410 });
   await sb.aiAction(tab, 'status');
   assert.equal(nodes['ai-url'].value, '');
+  assert.equal(nodes['ai-prompt'].value, '');
   assert.equal(nodes['ai-command'].textContent, '');
   assert.equal(nodes['ai-approve'].onclick, null);
   assert.equal(timers.size, 0);

@@ -21,6 +21,7 @@ function page(store = new Map()) {
   const requests = [], opened = [], windows = [], alerts = [], prompts = [], writes = [];
   const nodes = { app: {} };
   const sb = {
+    AbortController, setTimeout, clearTimeout,
     localStorage: {
       getItem(k) { return store.get(k) ?? null; },
       setItem(k, v) { writes.push([k, String(v)]); store.set(k, String(v)); },

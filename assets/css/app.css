@@ -867,6 +867,7 @@ select option { background: var(--panel); color: var(--text); }
 #ai-dialog .btn { flex-shrink: 0; }
 #ai-dialog #ai-url, .ai-guest #command { min-width: 0; font: 13px/1.6 monospace; }
 #ai-dialog #ai-url { flex: 1; }
+#ai-prompt { display: block; margin-top: 6px; font-family: inherit; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
 #ai-dialog section, .ai-guest section { border-top: 1px solid var(--border); margin-top: 20px; padding-top: 18px; }
 #ai-dialog pre, .ai-guest pre {
   border: 1px solid var(--border); border-radius: 7px; background: var(--bg); padding: 12px;

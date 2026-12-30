@@ -326,10 +326,26 @@
     return spec.fingerprint === undefined || spec.fingerprint === '' ? pin : matchFingerprint(pin, spec.fingerprint);
   }
 
+  // 网关的 SSH 拨号超时不覆盖浏览器到网关的网络、响应体或 WebSocket 握手。
+  // 各阶段独立计时，不把用户核对首次连接指纹的时间计入超时。
+  var connectTimeoutMs = 15000;
+
   function postSession(spec) {
-    return fetch('/api/session', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(spec)
-    }).then(parseApiResponse);
+    return timedSessionStep('创建会话超时，请检查网络或网关', function (signal) {
+      return fetch('/api/session', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(spec), signal: signal
+      }).then(parseApiResponse);
+    });
+  }
+
+  async function timedSessionStep(message, run) {
+    var controller = new AbortController();
+    var timer = setTimeout(function () { controller.abort(); }, connectTimeoutMs);
+    try { return await run(controller.signal); }
+    catch (err) {
+      if (controller.signal.aborted) throw new Error(message);
+      throw err;
+    } finally { clearTimeout(timer); }
   }
 
   function releaseSession(kind, token) {
@@ -363,8 +379,14 @@
       matchFingerprint(knownFingerprint(spec), pin);
       localStorage.setItem(LS_HOST_PREFIX + hostIdentity(spec), pin);
     }
-    if (typeof navigator !== 'undefined' && navigator.locks) await navigator.locks.request('webssh.hostkey', remember);
-    else remember();
+    // 已固定的指纹只需复核，重连不应等待其他窗口的首次确认锁。
+    if (localStorage.getItem(LS_HOST_PREFIX + hostIdentity(spec)) !== pin) {
+      if (typeof navigator !== 'undefined' && navigator.locks) {
+        await timedSessionStep('等待主机指纹确认超时', function (signal) {
+          return navigator.locks.request('webssh.hostkey', { signal: signal }, remember);
+        });
+      } else remember();
+    }
     if (!stillOpen()) return null;
     matchFingerprint(knownFingerprint(spec), pin);
     spec.fingerprint = pin;
@@ -1123,12 +1145,12 @@
   async function createSession(tab) {
     tab.status = 'connecting';
     tab.sess = null;
-    if (tab.id === state.activeTabId) {
-      state.active = { spec: tab.spec };
-      closeFtp(); stopMonitor();
-    }
-    renderTabbar();
     try {
+      if (tab.id === state.activeTabId) {
+        state.active = { spec: tab.spec };
+        closeFtp(); stopMonitor();
+      }
+      renderTabbar();
       if (tab.fingerprint) matchFingerprint(tab.fingerprint, tab.spec.fingerprint);
       var session = await requestSession(tab.spec, function () { return state.tabs.includes(tab); });
       if (!session) return;
@@ -1136,6 +1158,7 @@
       try { attachSession(tab, session); }
       catch (err) { releaseSession('session', session.token); throw err; }
     } catch (err) {
+      if (!state.tabs.includes(tab)) return;
       tab.status = 'error';
       tab.error = err.message;
       renderTabbar();
@@ -1330,37 +1353,63 @@
       state.active = { spec: tab.spec, token: tab.sess.token, fingerprint: tab.fingerprint };
     }
 
-    // 应用层心跳:每 20s 发一个文本帧,防止后台标签页/反向代理吞掉 WS 控制帧误判断线。
-    var hbTimer = setInterval(function () {
-      if (ws.readyState === WebSocket.OPEN) ws.send('ping');
-    }, 20000);
+    var opened = false, hbTimer;
+    var handshakeTimer = setTimeout(function () {
+      disconnect('WebSocket 握手超时，请检查网络或反向代理');
+    }, connectTimeoutMs);
+    if (tab.id === state.activeTabId) renderTabStatus(tab);
+
+    function disconnect(error) {
+      if (tab.ws !== ws) return;
+      clearTimeout(handshakeTimer);
+      clearInterval(hbTimer);
+      tab.ws = null;
+      if (tab.id === state.activeTabId) state.ws = null;
+      if (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN) ws.close();
+      // 仅回收从未打开的会话。正常断线交给网关处理，以保留独立的 AI 授权。
+      if (!opened) {
+        releaseSession('session', tab.sess.token);
+        tab.sess = null;
+        if (tab.id === state.activeTabId) {
+          state.active = { spec: tab.spec };
+          closeFtp(); stopMonitor();
+        }
+      }
+      tab.status = error ? 'error' : 'closed';
+      tab.error = error;
+      renderTabbar();
+    }
 
     ws.onopen = function () {
+      if (tab.ws !== ws || !state.tabs.includes(tab)) return;
+      clearTimeout(handshakeTimer);
+      opened = true;
+      hbTimer = setInterval(function () {
+        if (ws.readyState === WebSocket.OPEN) ws.send('ping');
+      }, 20000);
       tab.status = 'open';
       renderTabbar();
       ws.send('r:' + term.rows + ':' + term.cols);
       if (tab.spec.command) {
-        setTimeout(function () { if (ws.readyState === WebSocket.OPEN) ws.send(tab.spec.command + '\r'); }, 800);
+        setTimeout(function () { if (tab.ws === ws && ws.readyState === WebSocket.OPEN) ws.send(tab.spec.command + '\r'); }, 800);
       }
     };
     ws.onmessage = function (ev) {
+      if (tab.ws !== ws) return;
       if (typeof ev.data === 'string' || ev.data instanceof Blob) {
         var data = ev.data;
         if (data instanceof Blob) {
-          data.arrayBuffer().then(function (ab) { term.write(new Uint8Array(ab)); });
+          data.arrayBuffer().then(function (ab) { if (tab.ws === ws) term.write(new Uint8Array(ab)); });
         } else {
           term.write(data);
         }
       }
     };
     ws.onclose = function () {
-      clearInterval(hbTimer);
-      if (tab.ws !== ws) return;
-      tab.status = 'closed';
-      renderTabbar();
+      disconnect(opened ? '' : 'WebSocket 握手失败');
     };
     ws.onerror = function () {
-      if (tab.id === state.activeTabId) setStatus('WebSocket 错误', true);
+      disconnect(opened ? 'WebSocket 连接中断' : 'WebSocket 握手失败');
     };
   }
 
@@ -1387,15 +1436,20 @@
     }
   }
 
+  function clearAIShare() {
+    el('ai-url').value = el('ai-prompt').value = '';
+    el('ai-copy').textContent = '复制链接';
+    el('ai-copy-prompt').textContent = '复制提示词';
+  }
+
   function clearAIView() {
-    el('ai-url').value = '';
+    clearAIShare();
     el('ai-pair-code').value = '';
     el('ai-recent').textContent = '';
     el('ai-history').open = false;
     el('ai-command').textContent = el('ai-output').textContent = el('ai-target').textContent = '';
     el('ai-approve').onclick = el('ai-reject').onclick = el('ai-grant').onclick = null;
     el('ai-create').onclick = el('ai-revoke').onclick = el('ai-extend').onclick = null;
-    el('ai-copy').textContent = '复制链接';
   }
 
   function aiTimeLeft(expires, offset) {
@@ -1474,6 +1528,21 @@
       : '每条命令都需要你核对后批准。';
   }
 
+  async function copyAIField(fieldId, buttonId) {
+    var field = el(fieldId), text = field.value;
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch (e) {
+      if (field.value !== text) return;
+      field.focus(); field.select();
+      var copied = false;
+      try { copied = document.execCommand('copy'); } catch (_) { /* 保持选中，便于手动复制 */ }
+      if (!copied) { el(buttonId).textContent = '请手动复制'; return; }
+    }
+    if (field.value === text) el(buttonId).textContent = '已复制';
+  }
+
   function openAI() {
     var tab = activeTab();
     if (!aiReady(tab) && !(tab && tab.ai && tab.ai.link)) return;
@@ -1482,27 +1551,18 @@
     el('ai-access').onchange = describeAIGrant;
     describeAIGrant();
     var dialog = el('ai-dialog');
-    el('ai-hide').onclick = function () { dialog.close(); };
+    el('ai-hide').onclick = function () { clearAIView(); dialog.close(); };
     el('ai-manage-all').onclick = openAIManager;
-    dialog.onclose = clearAIView;
+    // 原生 close 事件异步触发；快速重开时不能清掉新面板里的内容。
+    dialog.onclose = function () { if (!dialog.open) clearAIView(); };
     el('ai-create').onclick = function () { aiAction(tab, 'create'); };
     el('ai-revoke').onclick = function () { aiAction(tab, 'revoke'); };
     el('ai-extend').onclick = function () {
       var a = tab.ai;
       if (a && a.link && confirmAIExtension(a)) aiAction(tab, 'extend');
     };
-    el('ai-copy').onclick = async function () {
-      var field = el('ai-url'), url = field.value;
-      if (!url) return;
-      try {
-        await navigator.clipboard.writeText(url);
-      } catch (e) {
-        if (field.value !== url) return;
-        field.focus(); field.select();
-        if (!document.execCommand('copy')) { el('ai-copy').textContent = '请手动复制'; return; }
-      }
-      if (field.value === url) el('ai-copy').textContent = '已复制';
-    };
+    el('ai-copy').onclick = function () { return copyAIField('ai-url', 'ai-copy'); };
+    el('ai-copy-prompt').onclick = function () { return copyAIField('ai-prompt', 'ai-copy-prompt'); };
     dialog.showModal();
     renderAI(tab);
   }
@@ -1525,8 +1585,7 @@
     el('ai-access').disabled = !!a.busy;
     el('ai-revoke').disabled = !!a.busy;
     if (!a.link) {
-      el('ai-url').value = '';
-      el('ai-copy').textContent = '复制链接';
+      clearAIShare();
       el('ai-command').textContent = el('ai-output').textContent = '';
       el('ai-approve').onclick = el('ai-reject').onclick = el('ai-grant').onclick = null;
       el('ai-pair-code').value = '';
@@ -1539,7 +1598,11 @@
     el('ai-mode').textContent = a.paired ? '已授权：配对客户端可按上述账号权限执行任意命令，无需逐条审批。'
       : a.pairMode ? '会话授权：请让 AI 申请配对，并通过原聊天把 8 位配对码告诉你。'
       : a.checks ? '已预批 uptime、free -h、df -h /，其他命令需逐条审批。' : '所有命令均需你逐条审批。';
-    if (el('ai-url').value !== url) el('ai-url').value = url;
+    if (el('ai-url').value !== url) {
+      clearAIShare();
+      el('ai-url').value = url;
+      el('ai-prompt').value = '这是我的 VPS 协作链接，你可以通过这个网页连接并操作 VPS：\n' + url;
+    }
     el('ai-expiry').textContent = '协作链接 ' + (a.managerID || '').slice(-6) + ' · ' + aiTimeLeft(a.expires, a.clockOffset);
     el('ai-extend').textContent = aiExtensionLabel(a);
     el('ai-extend').disabled = !!a.busy || !a.nextExpiry || a.nextExpiry === a.expires;
@@ -2021,6 +2084,7 @@
 
   function renderTabStatus(tab) {
     if (tab.status === 'open') setStatus('已连接 ' + tab.spec.host, false);
+    else if (tab.status === 'connecting' && tab.ws) setStatus('正在连接终端（WebSocket）...', false);
     else if (tab.status === 'connecting') setStatus('正在建立 SSH 会话...', false);
     else setStatus((tab.status === 'closed' ? '连接已断开' : '连接失败: ' + tab.error) + '，在终端按回车重连', true);
   }

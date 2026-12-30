@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Web SSH</title>
 <link rel="stylesheet" href="/assets/vendor/xterm.css?v=1">
-<link rel="stylesheet" href="/assets/css/app.css?v=38">
+<link rel="stylesheet" href="/assets/css/app.css?v=41">
 </head>
 <body>
 <div id="app"></div>
@@ -19,7 +19,7 @@
 <dialog id="ai-dialog" aria-labelledby="ai-title">
   <header><h2 id="ai-title">AI 协作</h2><div class="ai-row"><button class="btn sm" id="ai-manage-all">管理全部授权</button><button class="btn sm" id="ai-hide" autofocus>收起</button></div></header>
   <p id="ai-target"></p>
-  <p>把链接发给能访问本站的 AI。终端掉线不影响已批准的命令。请保留此页面，网络恢复后可继续审批。</p>
+  <p>把提示词复制给可信的 AI，再在聊天中告诉它具体任务。</p>
   <div id="ai-start">
     <div class="field">
       <label for="ai-access">授权方式</label>
@@ -36,8 +36,15 @@
     <p id="ai-mode"></p>
     <div class="field">
       <label for="ai-url" id="ai-expiry">协作链接</label>
-      <div class="ai-row"><input id="ai-url" type="text" autocomplete="off" readonly><button class="btn primary" id="ai-copy">复制链接</button></div>
+      <div class="ai-row"><input id="ai-url" type="text" autocomplete="off" readonly><button class="btn" id="ai-copy">复制链接</button></div>
       <div class="hint">关闭终端或网页不会撤销。可回首页「AI 授权管理」继续管理。</div>
+    </div>
+    <div class="field">
+      <div class="ai-row">
+        <label for="ai-prompt">发给 AI 的提示词</label>
+        <button class="btn primary sm" id="ai-copy-prompt">复制提示词</button>
+      </div>
+      <textarea id="ai-prompt" rows="3" readonly autocomplete="off" spellcheck="false"></textarea>
     </div>
     <div class="ai-row"><button class="btn sm" id="ai-extend">延长 30 分钟</button><button class="btn sm danger" id="ai-revoke">撤销链接</button></div>
     <div class="ai-deadline" id="ai-extension-note" role="status"></div>
@@ -63,6 +70,6 @@
 <script src="/assets/vendor/xterm-addon-fit.js?v=1"></script>
 <script src="/assets/vendor/xterm-addon-search.js?v=1"></script>
 <script src="/assets/js/password-visibility.js?v=1"></script>
-<script src="/assets/js/app.js?v=43"></script>
+<script src="/assets/js/app.js?v=48"></script>
 </body>
 </html>
