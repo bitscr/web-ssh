@@ -4,6 +4,7 @@ name: release
 # 同名版本已存在时,勾选 overwrite 会删除旧 Release 和 tag,在当前提交上重新发布
 # 产物:GitHub Release 附件
 #   - install.sh / install.sh.sha256       (一键部署脚本,顶层附件)
+#   - uninstall.sh / uninstall.sh.sha256   (一键卸载脚本,顶层附件)
 #   - webssh-linux-amd64.tar.gz(+.sha256)  (内含 webssh 二进制)
 #   - webssh-linux-arm64.tar.gz(+.sha256)
 
@@ -115,10 +116,13 @@ jobs:
         env:
           TAG: ${{ inputs.tag }}
 
-      - name: 准备 install.sh 附件
+      - name: 准备安装和卸载脚本附件
         run: |
-          cp scripts/install.sh dist/install.sh
-          sha256sum dist/install.sh | sed 's|dist/||' > dist/install.sh.sha256
+          for script in install.sh uninstall.sh; do
+            bash -n "scripts/$script"
+            cp "scripts/$script" dist/
+            (cd dist && sha256sum "$script" > "$script.sha256")
+          done
           ls -l dist/
 
       - name: 发布 Release
@@ -150,6 +154,8 @@ jobs:
           gh release create "$TAG" \
             dist/install.sh \
             dist/install.sh.sha256 \
+            dist/uninstall.sh \
+            dist/uninstall.sh.sha256 \
             dist/webssh-linux-amd64.tar.gz \
             dist/webssh-linux-amd64.tar.gz.sha256 \
             dist/webssh-linux-arm64.tar.gz \

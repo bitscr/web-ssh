@@ -30,7 +30,7 @@ function page(store = new Map()) {
     window: Object.assign(new EventTarget(), { open: url => { windows.push(url); return {}; }, history: { replaceState() {} } }),
     document: Object.assign(new EventTarget(), { getElementById: id => nodes[id] }),
     location: { origin: 'https://gateway.test', pathname: '/', search: '', hash: '' },
-    URLSearchParams, atob, btoa, alert: m => alerts.push(m), confirm: m => { prompts.push(m); return true; },
+    URL, URLSearchParams, atob, btoa, alert: m => alerts.push(m), confirm: m => { prompts.push(m); return true; },
     fetch: async (url, opts) => {
       const body = JSON.parse(opts.body);
       requests.push({ url, body });
@@ -55,9 +55,27 @@ function editFields(nodes, savePass) {
   for (const [id, value] of Object.entries({ name: base.name, host: base.host, port: '22', user: 'other',
     auth: base.authType, pass: '', key: material.privateKey, passphrase: material.passphrase, cmd: '' })) nodes['f-' + id] = { value };
   nodes['editor-err'] = { style: {} };
+  nodes['f-protocol-ttyd'] = { checked: false };
   nodes['f-savepass'] = { checked: savePass };
   nodes['editor-screen'] = { remove() {} };
 }
+
+test('快速连接切到 ttyd 后只提交网页目标和 Basic 认证，不发送隐藏的 SSH 凭据或初始命令', async () => {
+  const { sb, nodes, requests, opened, store } = page();
+  const host = 'https://terminal.example.com/console';
+  Object.assign(nodes, {
+    'home-err': { style: {} }, 'h-protocol-ttyd': { checked: true }, 'h-name': { value: '' },
+    'h-ttyd-url': { value: host + '/' }, 'h-ttyd-user': { value: 'web' },
+    'h-ttyd-pass': { value: 'sample-basic' }, 'h-ttyd-save': { checked: false },
+    'h-pass': { value: 'sample-ssh' }, 'h-key': { value: 'sample-key' }, 'h-cmd': { value: 'sample-command' }
+  });
+  sb.reply = () => ({ status: 200, data: { transport: 'ttyd', host, user: 'web', token: 'test-session' } });
+  sb.quickConnect();
+  await tick();
+  assert.deepEqual(requests, [{ url: '/api/session', body: { authType: 'ttyd', host, user: 'web', password: 'sample-basic' } }]);
+  assert.equal(opened[0].conn.authType, 'ttyd');
+  assert.doesNotMatch(JSON.stringify([...store]), /sample-/);
+});
 
 test('历史误存的私钥、口令、摘要和旧密码在启动时清理，不能再从备份恢复', () => {
   const store = seed({ ...base, ...material, password: 'sample-obsolete' });

@@ -7,6 +7,9 @@
 # 指定版本:
 #   curl -fsSL https://github.com/bitscr/web-ssh/releases/latest/download/install.sh | sudo TAG=v0.2.0 bash
 #
+# 卸载(也可给本脚本传入 --uninstall):
+#   curl -fsSL https://github.com/bitscr/web-ssh/releases/latest/download/uninstall.sh | sudo bash
+#
 # 行为:
 #   1. 识别架构(amd64/arm64)
 #   2. 下载对应 tar.gz + 校验 sha256(不匹配即中止)
@@ -14,18 +17,34 @@
 #   4. 写 systemd 单元 web-ssh.service,enable --now
 #   5. 健康检查 127.0.0.1:23456
 #
-# 二进制内置监听 127.0.0.1:23456;服务单元同时设置 CPU、内存、进程数和文件描述符上限。
+# 二进制内置监听 127.0.0.1:23456;服务单元同时设置 CPU、内存、进程数、文件描述符上限，
+# 且默认不把程序日志和 core dump 写入网关磁盘。
 set -euo pipefail
 
 BIN_DIR=/opt/web-ssh
 SERVICE_NAME=web-ssh
 REPO=bitscr/web-ssh
 TAG="${TAG:-latest}"
+UNINSTALL_URL="https://github.com/${REPO}/releases/latest/download/uninstall.sh"
 
 log() { printf '[web-ssh] %s\n' "$*"; }
 die() { printf '[web-ssh] %s\n' "$1" >&2; exit "${2:-1}"; }
 
 [ "$(id -u)" -eq 0 ] || die "需要 root 权限运行(请用 sudo bash)" 1
+
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+
+case "${1:-}" in
+  --uninstall|uninstall)
+    curl -fsSL --max-time 30 -o "${TMP}/uninstall.sh" "$UNINSTALL_URL" \
+      || die "下载卸载脚本失败: $UNINSTALL_URL"
+    bash "${TMP}/uninstall.sh"
+    exit 0
+    ;;
+  '') ;;
+  *) die "用法: bash install.sh [--uninstall]" ;;
+esac
 
 case "$(uname -m)" in
   x86_64|amd64) ARCH=amd64 ;;
@@ -46,9 +65,6 @@ fi
 
 BASE="https://github.com/${REPO}/releases/download/${TAG}"
 PKG="webssh-linux-${ARCH}.tar.gz"
-
-TMP=$(mktemp -d)
-trap 'rm -rf "$TMP"' EXIT
 
 # --- 下载 + 校验 ---
 log "下载 $PKG"
@@ -87,6 +103,11 @@ WorkingDirectory=${BIN_DIR}
 ExecStart=${BIN_DIR}/webssh
 Restart=on-failure
 RestartSec=3
+
+# 网关不保存 AI 协作命令、回执或输出；标准输出/错误也不交给 journald，避免日志持续占用磁盘。
+StandardOutput=null
+StandardError=null
+LimitCORE=0
 
 # 防止公网反向代理被异常请求拖垮:与程序内并发上限形成双重边界。
 MemoryMax=512M
@@ -130,6 +151,7 @@ if [ "$ok" = 1 ]; then
   log "   监听: http://127.0.0.1:23456/（仅本机）"
   log "   请将域名的 HTTPS 反向代理指向 127.0.0.1:23456"
   log "   服务: systemctl status ${SERVICE_NAME}"
+  log "   卸载: curl -fsSL $UNINSTALL_URL | sudo bash"
 else
-  die "健康检查失败: 127.0.0.1:23456 无响应(查看 systemctl status ${SERVICE_NAME} / journalctl -u ${SERVICE_NAME})" 3
+  die "健康检查失败: 127.0.0.1:23456 无响应(查看 systemctl status ${SERVICE_NAME} 和反向代理配置)" 3
 fi

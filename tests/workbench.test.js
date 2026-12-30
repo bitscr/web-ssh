@@ -1223,6 +1223,7 @@ test('行号槽保留换行且与文本框并排,字号行高一致', () => {
 for (const authType of ['password', 'key']) {
   test('快速连接复用首次会话，已保存空密码与临时私钥不进入新标签 URL: ' + authType, async () => {
     const fields = { 'home-err': { style: {} }, 'h-savepass': { checked: authType === 'password' } };
+    fields['h-protocol-ttyd'] = { checked: false };
     for (const [id, value] of Object.entries({ name: '', host: 'vps.example', user: 'root', port: '22',
       auth: authType, pass: '', key: 'sample-pem', passphrase: 'sample-phrase', cmd: '' })) fields['h-' + id] = { value };
     const requests = [];

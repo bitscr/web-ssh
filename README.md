@@ -1,11 +1,12 @@
 # web-ssh
 
-自建 Web SSH 网关:浏览器里管理 VPS 连接、SSH 终端、SFTP 文件面板。单二进制(Go),前端内嵌,数据默认只存在你自己的浏览器本地。
+自建 Web SSH 网关:浏览器里管理 VPS 连接、SSH 和 ttyd 终端、SFTP 文件面板。单二进制(Go),前端内嵌,数据默认只存在你自己的浏览器本地。
 
 - 纯前端保存 VPS 信息和命令板:连接配置、命令都存在 localStorage;密码/私钥只有明确勾选保存时才持久化,导出/导入完全不经过服务端
 - WebSocket 承载终端，文件面板通过 HTTP 接口流式传输文件
 - 二进制固定监听 `127.0.0.1:23456`; SSH/SFTP/HTTP 并发与文件传输都有硬上限
 - 在已连接的终端生成短期 AI 协作链接，支持逐条审批、只读检查或一次配对授权；浏览器短时掉线不影响已授权的操作
+- 网关无本地数据库或对话历史；AI 命令、回执和输出只在内存中短暂存在，默认不将程序日志或 core dump 写入磁盘
 
 ## 一键部署
 
@@ -27,6 +28,38 @@ curl -fsSL https://github.com/bitscr/web-ssh/releases/latest/download/install.sh
 ```bash
 curl -fsSL https://github.com/bitscr/web-ssh/releases/download/v0.2.0/install.sh | sudo TAG=v0.2.0 bash
 ```
+
+## 一键卸载
+
+卸载会立即断开经过本网关的所有连接。请通过**独立的 SSH 连接或服务器控制台**执行，不要在要卸载的 Web SSH 终端里执行：
+
+```bash
+curl -fsSL https://github.com/bitscr/web-ssh/releases/latest/download/uninstall.sh | sudo bash
+```
+
+也可以给安装命令末尾的 `sudo bash` 加上 `-s -- --uninstall`，调用同一个卸载脚本。已下载脚本时，可离线执行 `sudo bash uninstall.sh`。
+
+脚本会停止并禁用 `web-ssh.service`，删除服务单元和程序，仅在 `/opt/web-ssh` 为空时删除该目录。自定义 systemd drop-in、反向代理配置和浏览器里保存的连接、命令均会保留。
+
+## 磁盘占用与数据保存
+
+网关本身不保存 AI 对话、命令历史、命令输出、连接凭据或 SFTP 文件。AI 协作的命令、审批回执和输出只存在于运行进程内存中，协作链接失效、会话结束或服务重启后即丢弃；SFTP 上传、下载和解压都在目标 VPS 上执行，不会写入网关 VPS。
+
+一键安装生成的 systemd 单元还设置了 `StandardOutput=null`、`StandardError=null` 和 `LimitCORE=0`：程序日志不会进入 systemd journal，进程崩溃也不会生成 core 文件。代价是无法使用 `journalctl -u web-ssh` 查看程序日志；排错时请查看 `systemctl status web-ssh`、反向代理日志或临时修改 systemd drop-in 后重启服务。
+
+如果你已经安装过旧版本，重新执行一次安装命令即可更新服务单元；不需要卸载。检查服务配置：
+
+```bash
+systemctl cat web-ssh
+```
+
+其中应看到 `StandardOutput=null`、`StandardError=null` 和 `LimitCORE=0`。systemd 自身可能保留极少量的服务状态元数据，但不会保存 AI 对话内容；其他服务、反向代理和系统 journal 的磁盘占用不由本项目控制。
+
+## 连接 ttyd
+
+首页点 **连接 ttyd**，或在 **快速连接**、**新建连接**、**编辑连接** 顶部选 **ttyd · Web 终端**。填写目标机器上已经运行的 ttyd 页面地址（如 `https://terminal.example.com/console/`），不是 SSH 地址或 Komari 控制台地址。仅当目标启用了 HTTP Basic 认证时才填写用户名和密码。安装本项目不会在目标机器上自动安装 ttyd。
+
+默认只允许公网 HTTPS。私有部署需在网关服务的环境变量 `WEBSSH_TTYD_ALLOW` 中列出允许的完整页面地址，多个地址用逗号分隔；设置后所有目标都必须在列表内。ttyd 不提供 SFTP 和资源监控。AI 协作要求每次连接启动独立、可写的 sh/bash 终端，不适用于共享会话或登录菜单。
 
 ## AI 协作链接
 
@@ -81,7 +114,7 @@ curl -fsSL https://github.com/bitscr/web-ssh/releases/download/v0.2.0/install.sh
 1. Actions → `release` → Run workflow
 2. 输入 tag(格式 `vX.Y.Z`,如 `v0.2.0`),测试包勾 pre-release
 3. Action 自动跑 `go vet` + 后端测试 + 前端 JS 回归,全过才构建
-4. 产出 `webssh-linux-amd64.tar.gz` / `webssh-linux-arm64.tar.gz`(内含 `webssh` + `install.sh`)+ sha256,发到该 tag 的 Release
+4. 将 `webssh-linux-amd64.tar.gz` / `webssh-linux-arm64.tar.gz`（内含 `webssh`）、独立的 `install.sh` / `uninstall.sh` 及各自的 SHA-256 校验文件发布到该 tag 的 Release
 
 ## 开发
 

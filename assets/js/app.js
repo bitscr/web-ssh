@@ -145,6 +145,9 @@
     var paths = {
       terminal: '<path d="m5 7 5 5-5 5m8 0h6"/>',
       server: '<rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01M12 6.5h5M12 17.5h5"/>',
+      bolt: '<path d="M13.5 2 4 13h7l-.5 9L20 10h-7z"/>',
+      globe: '<circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/>',
+      spark: '<path d="M10 3c.8 6.4 2.5 8.2 9 9-6.5.8-8.2 2.6-9 9-.8-6.4-2.5-8.2-9-9 6.5-.8 8.2-2.6 9-9ZM19 2v6m-3-3h6"/>',
       grid: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
       search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/>',
       plus: '<path d="M12 5v14M5 12h14"/>',
@@ -173,7 +176,7 @@
     if (el('ai-manager') && el('ai-manager').open) el('ai-manager-refresh').click();
   });
   document.addEventListener('keydown', function (e) {
-    if (state.view === 'home' && e.key === '/' && !e.target.closest('input, textarea, select')) {
+    if (state.view === 'home' && e.key === '/' && !e.target.closest('input, textarea, select, dialog, .screen')) {
       e.preventDefault();
       el('conn-search').focus();
     }
@@ -186,40 +189,45 @@
     closeFtp();
     app.className = 'home-app';
     app.innerHTML =
-      '<div class="home-shell">' +
-      '<aside class="home-rail" aria-label="工作区导航">' +
-        '<div class="brand"><span class="brand-mark">' + uiIcon('terminal') + '</span><div><strong>WebSSH</strong><span>你的私人服务器工作区</span></div></div>' +
-        '<div class="rail-label">工作区</div>' +
-        '<div class="rail-nav active" aria-current="page">' + uiIcon('grid') + '<span>连接管理</span><span class="nav-count">' + state.conns.length + '</span></div>' +
-        '<button class="rail-nav" id="nav-quick">' + uiIcon('terminal') + '<span>快速连接</span></button>' +
-        '<div class="rail-label backup-label">本地备份</div>' +
-        '<button class="rail-nav" id="btn-import" aria-label="导入数据" title="从 JSON 备份恢复连接和命令,不上传到服务端">' + uiIcon('upload') + '<span>导入数据</span></button>' +
-        '<button class="rail-nav" id="btn-export" aria-label="导出备份" title="导出连接和命令,包含已保存的密码和私钥">' + uiIcon('download') + '<span>导出备份</span></button>' +
-        '<div class="rail-bottom"><div class="local-indicator"><span></span> LOCAL WORKSPACE</div><p>数据留在你的浏览器。<br>连接世界,不必交出控制权。</p></div>' +
-      '</aside>' +
-      '<div class="home-content">' +
-        '<header class="topbar home-topbar"><span class="breadcrumb">工作区 <span>/</span> <strong>连接管理</strong></span><span class="spacer"></span><button class="btn sm" id="nav-ai">' + uiIcon('link') + ' AI 授权管理</button><span class="local-chip">' + uiIcon('shield') + ' 本地存储</span></header>' +
-        '<main class="home-body">' +
-          '<div class="page-heading"><div><div class="eyebrow">YOUR INFRASTRUCTURE, SIMPLIFIED</div><h1>连接管理<span class="heading-dot">.</span></h1><p>所有服务器,一个安静而高效的工作区。</p></div>' +
-            '<button class="btn primary" id="btn-new">' + uiIcon('plus') + ' 新建连接</button></div>' +
-          '<div class="home-columns">' +
-            '<section class="connection-section" aria-label="已保存连接">' +
-              '<div class="connection-toolbar"><div class="section-title">全部连接 <span class="count-pill">' + state.conns.length + '</span></div><span class="section-caption">SSH / SFTP</span></div>' +
-              '<div class="connection-search">' + uiIcon('search') + '<input id="conn-search" type="search" placeholder="搜索名称、主机或用户名…" aria-label="搜索已保存连接" autocomplete="off"><kbd>/</kbd></div>' +
-              '<div class="conn-list" id="conn-list">' + connListHtml() + '</div>' +
-              '<div class="connection-footnote">' + uiIcon('arrow') + ' 点击连接卡片,在新标签页打开终端</div>' +
-            '</section>' +
-            '<section class="quick-panel" id="quick-connect" aria-label="快速连接">' + homeFormHtml() + '</section>' +
+      '<header class="home-nav">' +
+        '<div class="brand"><span class="brand-mark">' + uiIcon('terminal') + '</span>WebSSH</div>' +
+        '<nav aria-label="工作区工具">' +
+          '<button class="btn" id="nav-quick" aria-label="快速连接" title="快速连接">' + uiIcon('bolt') + '<span>快速连接</span></button>' +
+          '<button class="btn" id="btn-import" aria-label="导入数据" title="从 JSON 备份恢复连接和命令，不上传到服务端">' + uiIcon('upload') + '<span>导入数据</span></button>' +
+          '<button class="btn" id="btn-export" aria-label="导出备份" title="导出连接和命令，包含已保存的密码和私钥">' + uiIcon('download') + '<span>导出备份</span></button>' +
+        '</nav>' +
+        '<button class="btn" id="nav-ai">' + uiIcon('spark') + ' AI 授权管理</button>' +
+      '</header>' +
+      '<main class="home-body">' +
+        '<header class="page-heading">' +
+          '<h1>连接你的服务器</h1>' +
+          '<p>通过 SSH 或 ttyd 连接终端，用 SFTP 管理文件。</p>' +
+          '<div class="connection-actions">' +
+            '<button class="btn primary" id="btn-new">' + uiIcon('plus') + ' 新建连接</button>' +
+            '<button class="btn" id="btn-ttyd">' + uiIcon('globe') + ' 连接 ttyd</button>' +
           '</div>' +
-          '<footer class="home-footer"><span>WebSSH <span class="footer-sep">/</span> SSH · SFTP · 命令工作台</span><span>为自己的服务器,留一个顺手的入口。</span></footer>' +
-        '</main>' +
-      '</div></div>';
+        '</header>' +
+        '<div class="home-columns' + (state.conns.length ? '' : ' is-empty') + '">' +
+          '<section class="connection-section" aria-label="已保存连接">' +
+            '<div class="connection-toolbar"><h2>' + uiIcon('grid') + ' 已保存连接 <span class="count-pill">' + state.conns.length + '</span></h2>' +
+              '<span class="local-chip">' + uiIcon('lock') + ' 本地存储</span></div>' +
+            '<div class="connection-search">' + uiIcon('search') + '<input id="conn-search" type="search" placeholder="搜索名称、主机或用户名" aria-label="搜索已保存连接" autocomplete="off"><kbd>/</kbd></div>' +
+            '<div class="conn-list" id="conn-list" aria-live="polite">' + connListHtml() + '</div>' +
+          '</section>' +
+          '<section class="quick-panel" id="quick-connect" aria-label="快速连接">' + homeFormHtml() + '</section>' +
+        '</div>' +
+      '</main>';
 
-    el('btn-new').addEventListener('click', openEditor);
+    el('btn-new').addEventListener('click', function () { openEditor(); });
     el('nav-ai').addEventListener('click', openAIManager);
     el('btn-import').addEventListener('click', importLocalData);
     el('btn-export').addEventListener('click', exportLocalData);
-    el('nav-quick').addEventListener('click', function () { el(el('h-protocol').value === 'ttyd' ? 'h-ttyd-url' : 'h-host').focus(); });
+    el('btn-ttyd').addEventListener('click', function () {
+      el('h-protocol-ttyd').click();
+      el('quick-connect').scrollIntoView({ block: 'start' });
+      el('h-ttyd-url').focus();
+    });
+    el('nav-quick').addEventListener('click', function () { el(el('h-protocol-ttyd').checked ? 'h-ttyd-url' : 'h-host').focus(); });
     el('conn-search').addEventListener('input', function () {
       el('conn-list').innerHTML = connListHtml(this.value);
       bindConnList();
@@ -235,15 +243,15 @@
       return !query || [c.name, c.host, c.user].join(' ').toLowerCase().indexOf(query) !== -1;
     });
     if (!conns.length) {
-      return '<div class="connections-empty"><span class="empty-icon">' + uiIcon(query ? 'search' : 'server') + '</span><h3>' +
-        (query ? '没有匹配的连接' : '你的下一台服务器,从这里开始') + '</h3><p>' +
-        (query ? '试试其他名称、主机地址或用户名。' : '填写右侧连接信息,成功连接后会自动保存。') + '</p></div>';
+      return '<div class="connections-empty">' +
+        (query ? '<span class="empty-icon">' + uiIcon('search') + '</span><h3>没有匹配的连接</h3><p>试试其他名称、主机地址或用户名。</p>' :
+          '<img src="/assets/img/servers.svg?v=1" width="176" height="112" alt=""><h3>还没有保存的连接</h3><p>连接成功后，你的下一台服务器会自动出现在这里。</p>') + '</div>';
     }
     return conns.map(function (c) {
       var web = c.authType === 'ttyd';
       var target = web ? c.host : c.user + '@' + c.host + ':' + (c.port || 22);
       return '<article class="conn-card" data-id="' + esc(c.id) + '" tabindex="0" aria-label="连接 ' + esc(c.name || c.host) + '">' +
-        '<div class="conn-card-head"><span class="server-icon">' + uiIcon('server') + '</span><div class="conn-identity"><div class="name">' + esc(c.name || c.host) + '</div><span class="conn-protocol">' + (web ? 'ttyd · WEB TERMINAL' : 'SSH CONNECTION') + '</span></div><span class="conn-open">' + uiIcon('arrow') + '</span></div>' +
+        '<div class="conn-card-head"><span class="server-icon">' + uiIcon(web ? 'globe' : 'server') + '</span><div class="conn-identity"><div class="name">' + esc(c.name || c.host) + '</div><span class="conn-protocol">' + (web ? 'ttyd' : 'SSH') + '</span></div><span class="conn-open">' + uiIcon('arrow') + '</span></div>' +
         '<div class="host" title="' + esc(target) + '">' + esc(target) + '</div>' +
         '<div class="conn-card-footer"><div class="conn-tags"><span class="badge' + (c.authType === 'key' ? ' badge-key' : '') + '">' +
           (web ? (c.user ? 'Basic 认证' : '无 Basic 认证') : c.authType === 'key' ? '密钥认证' : '密码认证') + '</span>' +
@@ -257,9 +265,14 @@
   // Separate controls prevent an SSH password, key or startup command from
   // being sent accidentally when switching to a web terminal.
   function protocolField(prefix, web) {
-    return '<div class="field"><label for="' + prefix + '-protocol">连接方式</label>' +
-      '<select id="' + prefix + '-protocol"><option value="ssh">SSH</option>' +
-      '<option value="ttyd"' + (web ? ' selected' : '') + '>ttyd · Web 终端</option></select></div>';
+    var group = prefix + '-protocol';
+    function option(value, text, checked) {
+      return '<label><input type="radio" name="' + group + '" id="' + group + '-' + value +
+        '" value="' + value + '" autocomplete="off" aria-controls="' + prefix + '-' + value + '-fields"' +
+        (checked ? ' checked' : '') + '><span>' + text + '</span></label>';
+    }
+    return '<div class="protocol-switch" id="' + group + '" role="radiogroup" aria-label="连接方式">' +
+      option('ssh', 'SSH', !web) + option('ttyd', 'ttyd · Web 终端', web) + '</div>';
   }
 
   function ttydFields(prefix, conn, pass) {
@@ -274,40 +287,39 @@
       field('user', 'Basic 用户名（可选）', web ? conn.user : '', '不是 VPS 登录用户名') +
       field('pass', 'Basic 密码（可选）', web ? pass : '', '未启用 Basic 认证时留空') +
       '<label class="checkline"><input type="checkbox" id="' + prefix + '-ttyd-save"' + (web && conn.savePass ? ' checked' : '') + '> 在本浏览器保存 Basic 密码</label>' +
-      '<p class="hint">无需 SSH。AI 需要可写的独立 sh/bash 终端（-W），不支持共享会话、SFTP 或资源条。公网请使用 HTTPS。</p></div>';
+      '<p class="ttyd-hint">填写已运行的 ttyd 页面网址，默认使用 HTTPS。无需 SSH，不支持 SFTP 或资源监控。AI 协作需要可写的独立 sh/bash 终端（-W）。</p></div>';
   }
 
   function homeFormHtml() {
     return '<div class="home-form">' +
-      '<div class="home-form-head"><span class="quick-icon">' + uiIcon('terminal') + '</span><div><h2>快速连接</h2><p>下一站,你的服务器。</p></div><span class="ssh-pill" id="h-protocol-badge">SSH</span></div>' +
-      '<div class="err-banner" id="home-err" style="display:none"></div>' +
-      '<div class="form-section-label"><span>01</span> 连接信息</div>' +
-      '<div class="field"><label for="h-name">连接名称 <span class="optional">可选</span></label><input type="text" id="h-name" placeholder="例如:生产环境 · 东京" autocomplete="off"></div>' +
-      protocolField('h', false) + ttydFields('h') + '<div id="h-ssh-fields">' +
-      '<div class="field"><label for="h-host">主机地址</label><input type="text" id="h-host" placeholder="192.0.2.1 或 server.example.com" autocomplete="off" spellcheck="false"></div>' +
-      '<div class="home-form-grid"><div class="field"><label for="h-user">用户名</label><input type="text" id="h-user" value="root" autocomplete="off" spellcheck="false"></div><div class="field"><label for="h-port">端口</label><input type="number" id="h-port" min="1" max="65535" value="22"></div></div>' +
-      '<div class="form-section-label"><span>02</span> 身份验证</div>' +
-      '<div class="field"><label for="h-auth">认证方式</label><select id="h-auth"><option value="password">密码认证</option><option value="key">SSH 私钥</option></select></div>' +
+      '<div class="home-form-head"><h2>' + uiIcon('bolt') + ' 快速连接</h2>' + protocolField('h', false) + '</div>' +
+      '<div class="err-banner" id="home-err" role="alert" style="display:none"></div>' +
+      '<div class="field"><label for="h-name">连接名称 <span class="optional">可选</span></label><input type="text" id="h-name" placeholder="例如：生产环境 · 东京" autocomplete="off"></div>' +
+      ttydFields('h') + '<div id="h-ssh-fields">' +
+      '<div class="home-form-grid host-row"><div class="field"><label for="h-host">主机地址</label><input type="text" id="h-host" placeholder="IP 或域名" autocomplete="off" spellcheck="false"></div>' +
+        '<div class="field"><label for="h-port">端口</label><input type="number" id="h-port" min="1" max="65535" value="22"></div></div>' +
+      '<div class="home-form-grid"><div class="field"><label for="h-user">用户名</label><input type="text" id="h-user" value="root" autocomplete="off" spellcheck="false"></div>' +
+        '<div class="field"><label for="h-auth">认证方式</label><select id="h-auth"><option value="password">密码认证</option><option value="key">SSH 私钥</option></select></div></div>' +
       '<div class="field" id="h-password-field"><label for="h-pass">密码</label><input type="password" id="h-pass" autocomplete="new-password" placeholder="输入 SSH 密码"></div>' +
       '<div id="h-keywrap" class="field" style="display:none"><label for="h-key">SSH 私钥</label><input type="file" id="h-keyfile" aria-label="选择私钥文件" accept=".pem,.key,.ppk,.id_rsa,.id_ed25519"><textarea id="h-key" rows="5" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea><div class="field key-passphrase"><label for="h-passphrase">私钥口令 <span class="optional">可选</span></label><input type="password" id="h-passphrase" autocomplete="new-password"></div></div>' +
-      '<details class="connection-options"><summary>连接选项 <span>可选</span></summary><div class="field"><label for="h-cmd">连接后执行的命令</label><input type="text" id="h-cmd" placeholder="cd /var/www && ls" autocomplete="off"></div></details>' +
-      '<label class="checkline"><input type="checkbox" id="h-savepass" checked> 保存凭据 <span>密码/私钥仅在勾选后保存在本浏览器</span></label>' +
-      '</div><div class="home-form-actions"><button class="btn primary btn-lg" id="h-connect">' + uiIcon('terminal') + '<span>连接服务器</span>' + uiIcon('arrow') + '</button></div>' +
-      '<div class="form-security">' + uiIcon('shield') + '<span id="h-security">SSH 加密传输 · 凭据按上方开关保存</span></div></div>';
+      '<div class="connection-settings"><label class="checkline"><input type="checkbox" id="h-savepass" checked> 在本浏览器保存凭据</label>' +
+      '<details class="connection-options"><summary>连接选项</summary><div class="field"><label for="h-cmd">连接后执行的命令</label><input type="text" id="h-cmd" placeholder="cd /var/www && ls" autocomplete="off"></div></details>' +
+      '</div></div><button class="btn primary" id="h-connect"><span id="h-connect-label">连接服务器</span>' + uiIcon('arrow') + '</button>' +
+      '<div class="form-security">' + uiIcon('shield') + '<span id="h-security"></span></div></div>';
   }
 
   function bindProtocol(prefix) {
-    var select = el(prefix + '-protocol');
     function update() {
-      var web = select.value === 'ttyd';
+      var web = el(prefix + '-protocol-ttyd').checked;
       el(prefix + '-ssh-fields').hidden = web;
       el(prefix + '-ttyd-fields').hidden = !web;
+      el(prefix === 'h' ? 'home-err' : 'editor-err').style.display = 'none';
       if (prefix === 'h') {
-        el('h-protocol-badge').textContent = web ? 'ttyd' : 'SSH';
-        el('h-security').textContent = web ? '由网关连接 ttyd · 请核对目标网址' : 'SSH 加密传输 · 凭据按上方开关保存';
+        el('h-connect-label').textContent = web ? '连接 ttyd' : '连接服务器';
+        el('h-security').textContent = web ? '由网关连接 ttyd · 请核对目标网址' : 'SSH 加密传输 · 仅在勾选时保存密码或私钥';
       }
     }
-    select.addEventListener('change', update);
+    el(prefix + '-protocol').addEventListener('change', update);
     update();
   }
 
@@ -498,7 +510,7 @@
   function quickConnect() {
     var errBox = el('home-err');
     errBox.style.display = 'none';
-    if (el('h-protocol') && el('h-protocol').value === 'ttyd') {
+    if (el('h-protocol-ttyd').checked) {
       try {
         var web = ttydForm('h');
         connectAndSave(web.spec, web.conn, errBox);
@@ -557,57 +569,58 @@
     if (existing && !existing.savePass) f = Object.assign({}, existing, getSessionKey(id));
     var savedPass = existing && existing.savePass ? getSavedPass(id) : (sessionPwdMap[id] || '');
 
-    var html =
-      '<div class="screen open" id="editor-screen"><div class="card">' +
-      '<h3>' + (existing ? '编辑连接' : '新建连接') + '</h3>' +
-      '<div class="err-banner" id="editor-err" style="display:none"></div>' +
-      '<div class="field"><label>名称(可留空,默认用主机名)</label>' +
-      '<input type="text" id="f-name" placeholder="例如:我的 VPS" value="' + esc(f.name || '') + '"></div>' +
-      protocolField('f', f.authType === 'ttyd') + ttydFields('f', f, savedPass) + '<div id="f-ssh-fields">' +
-      '<div class="field"><label>主机地址</label>' +
+    var editor = document.createElement('dialog');
+    editor.id = 'editor-screen';
+    editor.setAttribute('aria-labelledby', 'editor-title');
+    editor.innerHTML =
+      '<h3 id="editor-title">' + (existing ? '编辑连接' : '新建连接') + '</h3>' +
+      protocolField('f', f.authType === 'ttyd') +
+      '<div class="err-banner" id="editor-err" role="alert" style="display:none"></div>' +
+      '<div class="field"><label for="f-name">连接名称 <span class="optional">留空时使用主机名</span></label>' +
+      '<input type="text" id="f-name" placeholder="例如：我的 VPS" value="' + esc(f.name || '') + '"></div>' +
+      ttydFields('f', f, savedPass) + '<div id="f-ssh-fields">' +
+      '<div class="field"><label for="f-host">主机地址</label>' +
       '<input type="text" id="f-host" placeholder="example.com 或 1.2.3.4" value="' + esc(f.authType === 'ttyd' ? '' : f.host) + '"></div>' +
-      '<div class="field" style="display:flex;gap:10px"><div style="flex:1"><label>用户名</label>' +
+      '<div class="field" style="display:flex;gap:10px"><div style="flex:1"><label for="f-user">用户名</label>' +
       '<input type="text" id="f-user" value="' + esc(f.authType === 'ttyd' ? 'root' : f.user || 'root') + '"></div>' +
-      '<div style="width:110px"><label>端口</label><input type="number" id="f-port" min="1" max="65535" value="' + esc(f.port || 22) + '"></div></div>' +
-      '<div class="field"><label>认证方式</label>' +
+      '<div style="width:110px"><label for="f-port">端口</label><input type="number" id="f-port" min="1" max="65535" value="' + esc(f.port || 22) + '"></div></div>' +
+      '<div class="field"><label for="f-auth">认证方式</label>' +
       '<select id="f-auth"><option value="password"' + (f.authType !== 'key' ? ' selected' : '') + '>密码</option>' +
       '<option value="key"' + (f.authType === 'key' ? ' selected' : '') + '>私钥</option></select></div>' +
-      '<div id="auth-pass" class="field"><label>密码</label>' +
+      '<div id="auth-pass" class="field"><label for="f-pass">密码</label>' +
       '<input type="password" id="f-pass" autocomplete="new-password" value="' + esc(f.authType === 'ttyd' ? '' : savedPass) + '">' +
       '<div class="hint">只有勾选保存凭据，密码或私钥才会存入本浏览器</div></div>' +
-      '<div id="auth-key" class="field" style="display:' + (f.authType === 'key' ? '' : 'none') + '"><label>私钥(PEM/OPENSSH)</label>' +
-      '<div class="hint">粘贴私钥内容,或选择本机私钥文件自动填入</div>' +
-      '<input type="file" id="f-keyfile" accept=".pem,.key,.ppk,.id_rsa,.id_ed25519" style="margin-bottom:6px">' +
+      '<div id="auth-key" class="field" style="display:' + (f.authType === 'key' ? '' : 'none') + '"><label for="f-key">私钥（PEM / OpenSSH）</label>' +
+      '<div class="hint">粘贴私钥内容，或选择本机私钥文件自动填入</div>' +
+      '<input type="file" id="f-keyfile" aria-label="选择私钥文件" accept=".pem,.key,.ppk,.id_rsa,.id_ed25519" style="margin-bottom:6px">' +
       '<textarea id="f-key" rows="6" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----">' + esc(f.privateKey || '') + '</textarea>' +
-      '<div class="field" style="margin-top:8px;display:flex;gap:8px"><div style="flex:1"><label>私钥口令(可选)</label>' +
+      '<div class="field" style="margin-top:8px;display:flex;gap:8px"><div style="flex:1"><label for="f-passphrase">私钥口令（可选）</label>' +
       '<input type="password" id="f-passphrase" value="' + esc(f.passphrase || '') + '"></div>' +
       '<div style="width:130px;align-self:flex-end"><label>&nbsp;</label>' +
       '<button type="button" class="btn sm" id="f-key-clear" style="width:100%">清空</button></div></div></div>' +
-      '<div class="field"><label>登录后自动执行命令(可选)</label>' +
-      '<input type="text" id="f-cmd" placeholder="例如:cd /var/www && ls" value="' + esc(f.command || '') + '"></div>' +
+      '<div class="field"><label for="f-cmd">登录后自动执行命令（可选）</label>' +
+      '<input type="text" id="f-cmd" placeholder="例如：cd /var/www && ls" value="' + esc(f.command || '') + '"></div>' +
       '<label class="checkline"><input type="checkbox" id="f-savepass"' + (f.savePass ? ' checked' : '') + '> 保存凭据到本浏览器</label></div>' +
       '<div class="footer">' +
       '<button class="btn" id="f-cancel">取消</button>' +
       '<button class="btn primary" id="f-conn">' + (existing ? '保存' : '连接') + '</button>' +
-      '</div></div></div>';
+      '</div>';
 
-    // 插入屏幕层
-    var old = el('editor-screen'); if (old) old.remove();
-    var div = document.createElement('div');
-    div.innerHTML = html;
-    app.appendChild(div.firstChild);
+    app.appendChild(editor);
     bindProtocol('f');
     if (f.authType === 'ttyd') {
       el('f-ttyd-url').addEventListener('input', function () { el('f-ttyd-pass').value = ''; });
     }
-    enhancePasswordFields(el('editor-screen'));
+    enhancePasswordFields(editor);
+    editor.addEventListener('close', function () { editor.remove(); });
+    editor.showModal();
 
     el('f-auth').addEventListener('change', function () {
       var key = el('f-auth').value === 'key';
       el('auth-pass').style.display = key ? 'none' : '';
       el('auth-key').style.display = key ? '' : 'none';
     });
-    el('f-cancel').addEventListener('click', function () { el('editor-screen').remove(); });
+    el('f-cancel').addEventListener('click', function () { editor.close(); });
     el('f-conn').addEventListener('click', function () { submitEditor(existing); });
 
     // 选择本地私钥文件 → 自动读入 textarea
@@ -634,7 +647,7 @@
   function submitEditor(existing) {
     var errBox = el('editor-err');
     errBox.style.display = 'none';
-    if (el('f-protocol') && el('f-protocol').value === 'ttyd') {
+    if (el('f-protocol-ttyd').checked) {
       try {
         var web = ttydForm('f', existing);
         saveConnection(web.conn, web.spec, existing);
@@ -846,7 +859,7 @@
   function showLinkDialog(url) {
     var html =
       '<div class="screen open" id="link-screen"><div class="card">' +
-      '<h3>🔗 快捷链接</h3>' +
+      '<h3>' + uiIcon('link') + ' 快捷链接</h3>' +
       '<div class="err-banner" id="link-err" style="display:none"></div>' +
       '<div class="field"><label>复制此链接,任何人在浏览器打开即可直接连接:</label>' +
       '<input type="text" id="link-url" readonly value="' + esc(url) + '" style="font-family:monospace;font-size:12px">' +
@@ -1415,7 +1428,7 @@
       fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", monospace',
       theme: {
         background: '#11161b', foreground: '#edf0f3',
-        cursor: '#b6ed89', selection: 'rgba(182,237,137,.25)',
+        cursor: '#8dbaff', selection: 'rgba(81,145,252,.32)',
         black: '#2a3948', red: '#ff7b7b', green: '#55c96a', yellow: '#e2ad3b',
         blue: '#72a7ff', magenta: '#dd96ff', cyan: '#55d5dd', white: '#edf3f8'
       },

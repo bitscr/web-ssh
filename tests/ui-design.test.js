@@ -29,6 +29,14 @@ test('[首页] 保留原背景图,不引入在线字体或图片依赖', () => {
   assert.doesNotMatch(CSS, /@import|url\(\s*["']?https?:\/\/|fonts\.googleapis/);
 });
 
+test('[首页] 背景与空状态插图均可由网关本地加载', () => {
+  const empty = homeSandbox([]).connListHtml();
+  assert.match(empty, /<img src="\/assets\/img\/[^"?]+\?v=\d+"[^>]* alt=""/);
+  for (const [, file] of (CSS + empty).matchAll(/"\/(assets\/img\/[^"?]+)\?v=\d+"/g)) {
+    assert.ok(fs.existsSync(file), '缺少页面资源：' + file);
+  }
+});
+
 test('[首页] 连接按名称、主机、用户名搜索,忽略大小写和两端空格', () => {
   const s = homeSandbox(CONNS);
   for (const query of [' TOKYO ', 'PROD.EXAMPLE', 'Deploy']) {
@@ -72,6 +80,39 @@ test('[首页] 快速连接保留现有全部字段和认证切换入口', () =>
   }
   for (const id of ['h-name', 'h-host', 'h-user', 'h-port', 'h-auth', 'h-pass', 'h-key', 'h-passphrase', 'h-cmd']) assert.ok(html.includes('for="' + id + '"'));
   assert.match(html, /<details class="connection-options">/);
+});
+
+test('[连接方式] 快速连接和编辑器并排显示 SSH 与 ttyd，并按当前协议切换字段', () => {
+  const s = homeSandbox([]);
+  for (const prefix of ['h', 'f']) {
+    const web = prefix === 'f';
+    const html = web ? s.protocolField(prefix, true) : s.homeFormHtml();
+    assert.match(html, /role="radiogroup" aria-label="连接方式"/);
+    assert.match(html, /<span>SSH<\/span>/);
+    assert.match(html, /<span>ttyd · Web 终端<\/span>/);
+    assert.match(html, new RegExp('id="' + prefix + '-protocol-' + (web ? 'ttyd' : 'ssh') + '"[^>]* checked>'));
+    let change;
+    const nodes = {
+      [prefix + '-protocol']: { addEventListener(type, listener) { assert.equal(type, 'change'); change = listener; } },
+      [prefix + '-protocol-ttyd']: { checked: web },
+      [prefix + '-ttyd-fields']: {}, [prefix + '-ssh-fields']: {},
+      [web ? 'editor-err' : 'home-err']: { style: {} }, 'h-security': {}, 'h-connect-label': {}
+    };
+    s.el = id => nodes[id];
+    s.bindProtocol(prefix);
+    for (const active of [web, !web, web]) {
+      if (active !== nodes[prefix + '-protocol-ttyd'].checked) {
+        nodes[prefix + '-protocol-ttyd'].checked = active;
+        change();
+      }
+      assert.equal(nodes[prefix + '-ttyd-fields'].hidden, !active);
+      assert.equal(nodes[prefix + '-ssh-fields'].hidden, active);
+      if (prefix === 'h') {
+        assert.equal(nodes['h-connect-label'].textContent, active ? '连接 ttyd' : '连接服务器');
+        assert.match(nodes['h-security'].textContent, active ? /核对目标网址/ : /勾选.*保存/);
+      }
+    }
+  }
 });
 
 test('[首页] 连接卡片 Enter 和空格打开连接,卡片按钮不触发重复连接', () => {

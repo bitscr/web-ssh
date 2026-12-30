@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 176 112" fill="none">
+  <defs>
+    <linearGradient id="shell" x2=".3" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#e0edff"/></linearGradient>
+    <linearGradient id="edge" x2="0" y2="1"><stop stop-color="#99c5ff"/><stop offset="1" stop-color="#6199ef"/></linearGradient>
+    <linearGradient id="cloud" x2="0" y2="1"><stop stop-color="#c9e4ff"/><stop offset="1" stop-color="#f4f9ff"/></linearGradient>
+    <g id="drive">
+      <path d="M-34-8Q-34-14-27-17L5-29Q10-31 15-29L36-22Q41-20 41-15V-3Q41 2 36 4L5 16Q0 18-5 16L-30 7Q-34 5-34 0Z" fill="url(#shell)" stroke="#a6c6fa"/>
+      <path d="M1 1 38-13Q41-14 41-17V-3Q41 2 36 4L5 16Q2 17 1 17Z" fill="url(#edge)"/>
+      <path d="M-33-9Q-32-7-29-6L-4 1Q-1 2 2 1L37-12" stroke="#b5d2ff"/>
+      <path d="m-27 1 11 4" stroke="#6f9ae8" stroke-width="2.8" stroke-linecap="round"/>
+      <circle cx="-7" cy="8" r="1.6" fill="#4688fa"/>
+    </g>
+  </defs>
+  <ellipse cx="89" cy="95" rx="55" ry="7" fill="#e9f1ff"/>
+  <path d="M40 80a16 16 0 0 1-2-32 32 32 0 0 1 60-10 21 21 0 0 1 30 12 15 15 0 1 1 8 30Z" fill="url(#cloud)"/>
+  <path d="M56 55c-31 5-50 16-44 24 10 16 136-1 150-19 8-10-11-12-26-12" stroke="#83b5ff" stroke-linecap="round" stroke-dasharray="2 4"/>
+  <use href="#drive" x="84" y="77"/><use href="#drive" x="84" y="56"/>
+  <path d="M71 43l7 3-8 3m11 1 9-3" stroke="#4f91ff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="135" cy="80" r="4" fill="#ffbb83" stroke="white" stroke-width="2"/>
+  <path d="M131 14Q132 23 140 24 132 25 131 34 130 25 122 24 130 23 131 14ZM31 25Q32 31 37 32 32 33 31 39 30 33 25 32 30 31 31 25Z" fill="#86b8ff"/>
+</svg>
