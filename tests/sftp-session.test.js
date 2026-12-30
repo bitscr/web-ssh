@@ -308,3 +308,78 @@ test('首次启动：终端确认指纹后才发送凭据并启动同指纹 SFTP
   assert.equal(JSON.parse(requests[2].opts.body).fingerprint, fingerprint);
   assert.doesNotMatch(JSON.stringify([...storage]), /temporary-input/);
 });
+
+test('SFTP 解压仅面向单选的受支持压缩文件，复合后缀不区分大小写', () => {
+  const { sb } = workbench();
+  const ftp = sb.state.ftp = { selected: {}, entries: [] };
+  function menu(name, attrs = {}) {
+    const entry = { path: '/data/' + name, name, ...attrs };
+    ftp.entries = [entry];
+    return sb.ftpContextFileItems(entry.path).find(item => item.act === 'extract');
+  }
+  for (const ext of ['zip', 'TAR', 'Tar.Gz', 'tgz', 'tar.bz2', 'tbz', 'TBZ2', 'gz', 'bz2']) {
+    const name = '版本.1.' + ext;
+    assert.equal(menu(name).path, '/data/' + name);
+    assert.equal(sb.ftpExtractName(ftp.entries[0]), '版本.1');
+  }
+  assert.equal(menu('a.zip.txt'), undefined);
+  assert.equal(menu('a.zip', { isDir: true }), undefined);
+  assert.equal(menu('a.zip', { mode: 'Lrwxrwxrwx' }), undefined);
+  ftp.selected = { '/data/a.zip': true, '/data/b.zip': true };
+  assert.equal(menu('a.zip'), undefined);
+});
+
+test('SFTP 解压校验名称、阻止重复提交，失败可改名重试，成功刷新原目录', async () => {
+  const { sb, activate, requests, node, nodes, errors } = workbench();
+  const entry = { path: '/srv/资料 & 1.TAR.GZ', name: '资料 & 1.TAR.GZ' };
+  const parts = {};
+  sb.document.createElement = () => Object.assign(node(), {
+    querySelector(key) { return parts[key] ||= node(); }
+  });
+  sb.setTimeout = () => {};
+  node('ftp-uploads');
+  activate(a);
+  await requests[0].reply({ token: 'sftp+a&b' });
+  await requests[1].reply({ path: '/srv', entries: [entry] });
+  sb.runFtpAct('extract', entry.path);
+  assert.equal(parts.input.value, '资料 & 1');
+  const submit = () => nodes['ftp-extract'].onsubmit(new Event('submit'));
+  parts.input.value = '../bad';
+  submit();
+  assert.equal(requests.length, 2);
+  assert.match(errors.pop(), /名称/);
+  parts.input.value = '解压目录';
+  submit(); submit();
+  assert.equal(requests.length, 3);
+  const url = new URL(requests[2].url, 'http://localhost');
+  assert.equal(url.pathname, '/api/sftp/extract');
+  assert.equal(url.searchParams.get('token'), 'sftp+a&b');
+  assert.equal(requests[2].opts.method, 'POST');
+  assert.deepEqual(JSON.parse(requests[2].opts.body), { path: entry.path, name: '解压目录' });
+  await requests[2].reply({ error: '已存在' }, false);
+  assert.equal(errors.pop(), '已存在');
+  assert.equal(parts['.ftp-create-row'].style.display, '');
+  parts.input.value = '副本';
+  submit();
+  await requests[3].reply({ ok: true, files: 2, path: '/srv/副本' });
+  assert.match(parts['[role="status"]'].textContent, /副本.*2 个文件/);
+  assert.equal(new URL(requests[4].url, 'http://localhost').searchParams.get('path'), '/srv');
+});
+
+test('SFTP 解压完成不打断目录跳转，也不跨会话刷新', async () => {
+  for (const switchHost of [false, true]) {
+    const { sb, activate, requests, node, nodes } = workbench();
+    const entry = { path: '/src.zip', name: 'src.zip' };
+    sb.document.createElement = () => Object.assign(node(), { querySelector: () => node() });
+    sb.setTimeout = () => {};
+    node('ftp-uploads');
+    activate(a);
+    await requests[0].reply({ token: 'sftp+a&b' });
+    await requests[1].reply({ path: '/', entries: [entry] });
+    sb.runFtpAct('extract', entry.path);
+    nodes['ftp-extract'].onsubmit(new Event('submit'));
+    if (switchHost) activate(b); else sb.ftpList('/next');
+    await requests[2].reply({ ok: true, path: '/src', files: 1 });
+    assert.equal(requests.length, 4);
+  }
+});

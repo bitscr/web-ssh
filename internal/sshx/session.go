@@ -3,6 +3,7 @@
 package sshx
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bitscr/web-ssh/internal/ttyd"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -22,7 +24,7 @@ type ConnSpec struct {
 	Host        string `json:"host"`
 	Port        int    `json:"port"`
 	User        string `json:"user"`
-	AuthType    string `json:"authType"` // password | key
+	AuthType    string `json:"authType"` // password | key | ttyd (Host 为页面 URL，User/Password 为可选 Basic 认证)
 	Password    string `json:"password,omitempty"`
 	PrivateKey  string `json:"privateKey,omitempty"`
 	Passphrase  string `json:"passphrase,omitempty"`
@@ -45,6 +47,10 @@ type Session struct {
 	Spec        ConnSpec
 	Client      *ssh.Client
 	SSHSess     *ssh.Session
+	webTerminal *ttyd.Conn
+	endpoint    *ttyd.Endpoint
+	lifetime    context.Context
+	cancel      context.CancelFunc
 	Stdin       io.WriteCloser
 	Stdout      io.Reader
 	StderrPipe  io.Reader
@@ -119,6 +125,16 @@ func (s *Session) Stderr() (io.Reader, bool) {
 	return s.StderrPipe, true
 }
 
+// CloseTerminal releases only the interactive channel, not a leased AI endpoint.
+func (s *Session) CloseTerminal() {
+	if s.webTerminal != nil {
+		_ = s.webTerminal.Close()
+	}
+	if s.SSHSess != nil {
+		_ = s.SSHSess.Close()
+	}
+}
+
 // Close 幂等关闭全部资源。
 func (s *Session) Close() {
 	s.mu.Lock()
@@ -134,9 +150,10 @@ func (s *Session) Close() {
 	if s.Client != nil {
 		_ = s.Client.Close()
 	}
-	if s.SSHSess != nil {
-		_ = s.SSHSess.Close()
+	if s.cancel != nil {
+		s.cancel()
 	}
+	s.CloseTerminal()
 }
 
 // WindowChange 同步 PTY 尺寸。
@@ -146,6 +163,9 @@ func (s *Session) WindowChange(rows, cols int) error {
 	}
 	if cols < 1 {
 		cols = 1
+	}
+	if s.webTerminal != nil {
+		return s.webTerminal.Resize(rows, cols)
 	}
 	if s.SSHSess == nil {
 		return errors.New("session not initialized")
@@ -226,8 +246,19 @@ func (c ConnSpec) metadata(fp string) ConnSpec {
 	return c
 }
 
-// Dial 建立 SSH 连接并拉起交互 shell。
+// Dial 建立 SSH 或 ttyd 交互终端。
 func Dial(spec ConnSpec, idle, lifetime time.Duration) (*Session, error) {
+	if spec.AuthType == "ttyd" {
+		ep, terminal, err := ttyd.Connect(spec.Host, spec.User, spec.Password)
+		if err != nil {
+			return nil, err
+		}
+		now := time.Now()
+		ctx, cancel := context.WithCancel(context.Background())
+		return &Session{Token: NewToken(), ReviewKey: NewToken(), Spec: spec.metadata(""),
+			webTerminal: terminal, endpoint: ep, lifetime: ctx, cancel: cancel,
+			Stdin: terminal, Stdout: terminal, IdleTimeout: idle, MaxLifetime: lifetime, lastSeen: now, started: now}, nil
+	}
 	client, raw, fp, err := dialSSHClient(spec)
 	if err != nil {
 		return nil, err

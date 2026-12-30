@@ -135,9 +135,7 @@ func (r *Registry) release(token string, endPTY bool) {
 	if link := r.assists[token]; endPTY && ok && link != nil && (link.active() || link.running()) {
 		link.detached = true
 		r.mu.Unlock()
-		if s.SSHSess != nil {
-			_ = s.SSHSess.Close()
-		}
+		s.CloseTerminal()
 		return
 	}
 	if ok {
@@ -375,23 +373,35 @@ func Handler(reg *Registry, fileReg *FileRegistry, version string, checkOrigin b
 		})
 	})
 
-	// POST /api/session:创建 SSH 会话。凭据只在请求体内,不落 URL、不落盘。
+	// POST /api/session:创建 SSH 或 ttyd 会话。凭据只在请求体内,不落 URL、不落盘。
 	mux.HandleFunc("POST /api/session", func(w http.ResponseWriter, r *http.Request) {
 		var spec sshx.ConnSpec
 		if !decodeRequest(w, r, 1<<20, &spec) {
 			return
 		}
-		if !validConnSpec(spec) {
+		kind := "SSH"
+		if spec.AuthType == "ttyd" {
+			kind = "ttyd"
+			if spec.Host == "" || spec.Port != 0 || spec.PrivateKey != "" || spec.Passphrase != "" || spec.Fingerprint != "" || spec.Command != "" {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "ttyd 只接受页面地址和可选的 Basic 用户名、密码"})
+				return
+			}
+		} else if !validConnSpec(spec) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "host/user 不能为空，或认证方式/私钥无效"})
 			return
 		}
 		s, err := reg.Create(spec)
 		if err != nil {
-			writeJSON(w, sessionErrorStatus(err, http.StatusUnprocessableEntity), sessionErrorBody("SSH 连接失败: ", err))
+			writeJSON(w, sessionErrorStatus(err, http.StatusUnprocessableEntity), sessionErrorBody(kind+" 连接失败: ", err))
 			return
 		}
-		log.Printf("[session] created %s host=%s user=%s fp=%s", s.Token[:8], s.Spec.Host, s.Spec.User, s.Fingerprint)
+		if kind == "ttyd" {
+			log.Printf("[session] created ttyd %s", s.Token[:8])
+		} else {
+			log.Printf("[session] created %s host=%s user=%s fp=%s", s.Token[:8], s.Spec.Host, s.Spec.User, s.Fingerprint)
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
+			"transport":   kind,
 			"reviewKey":   s.ReviewKey,
 			"token":       s.Token,
 			"fingerprint": s.Fingerprint,
@@ -421,7 +431,7 @@ func Handler(reg *Registry, fileReg *FileRegistry, version string, checkOrigin b
 			reg.Remove(token)
 			return
 		}
-		log.Printf("[term] attach %s host=%s", token[:8], s.Spec.Host)
+		log.Printf("[term] attach %s", token[:8])
 		Pump(ws, s, reg)
 	})
 

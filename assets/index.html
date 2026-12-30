@@ -19,6 +19,7 @@
 <dialog id="ai-dialog" aria-labelledby="ai-title">
   <header><h2 id="ai-title">AI 协作</h2><div class="ai-row"><button class="btn sm" id="ai-manage-all">管理全部授权</button><button class="btn sm" id="ai-hide" autofocus>收起</button></div></header>
   <p id="ai-target"></p>
+  <p id="ai-ttyd-note" hidden>请确认 ttyd 可写且每次连接都启动独立的 sh/bash，不是共享 tmux、登录提示或控制台菜单。AI 以新终端的系统用户运行，不是 Basic 用户；每条命令会另开一个连接。</p>
   <p>把提示词复制给可信的 AI，再在聊天中告诉它具体任务。</p>
   <div id="ai-start">
     <div class="field">
@@ -26,7 +27,7 @@
       <select id="ai-access" autocomplete="off">
         <option value="review">逐条审批</option>
         <option value="checks">预批三条只读检查</option>
-        <option value="pair">会话授权 · 当前 SSH 账号全部权限</option>
+        <option value="pair">会话授权 · 当前终端账号全部权限</option>
       </select>
       <p id="ai-access-hint"></p>
     </div>

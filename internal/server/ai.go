@@ -67,7 +67,7 @@ func (reg *Registry) aiRoutes(mux *http.ServeMux) {
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_ = aiPage.Execute(w, struct{ Checks, PairMode bool }{link.checks, link.pairMode})
+		_ = aiPage.Execute(w, struct{ Checks, PairMode, TTYD bool }{link.checks, link.pairMode, link.session.Spec.AuthType == "ttyd"})
 	})
 	mux.HandleFunc("POST /ai/{link}", func(w http.ResponseWriter, r *http.Request) {
 		var req map[string]string

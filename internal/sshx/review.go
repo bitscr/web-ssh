@@ -39,8 +39,18 @@ func (o *reviewOutput) Write(p []byte) (int, error) {
 
 func (s *Session) RunReviewed(command string) ReviewedResult {
 	result := ReviewedResult{ExitCode: -1}
+	if s.endpoint != nil && s.HasAttached() {
+		s.Touch()
+		var out reviewOutput
+		exit, err := s.endpoint.Run(s.lifetime, command, &out)
+		result.ExitCode, result.Output, result.Truncated = exit, out.buf.String(), out.truncated
+		if err != nil {
+			result.Error = err.Error()
+		}
+		return result
+	}
 	if s.Client == nil || !s.HasAttached() {
-		result.Error = "SSH 会话已断开"
+		result.Error = "终端会话已断开"
 		return result
 	}
 	s.Touch()

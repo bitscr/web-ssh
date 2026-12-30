@@ -27,7 +27,7 @@ func (l *aiLink) extend(expected time.Time) string {
 		return "到期时间已变化，请刷新核对"
 	}
 	if !l.expires.Before(l.limit) {
-		return "已到原 SSH 会话的最长有效期"
+		return "已到原终端会话的最长有效期"
 	}
 	l.expires = l.nextExpiry()
 	return ""
@@ -89,7 +89,11 @@ func (l *aiLink) summary() managedAI {
 	case l.checks:
 		mode = "已预批只读检查"
 	}
-	return managedAI{l.managerID, s.User + "@" + net.JoinHostPort(s.Host, strconv.Itoa(port)), mode, l.expires, l.nextExpiry()}
+	target := s.User + "@" + net.JoinHostPort(s.Host, strconv.Itoa(port))
+	if s.AuthType == "ttyd" {
+		target = "ttyd · " + s.Host
+	}
+	return managedAI{l.managerID, target, mode, l.expires, l.nextExpiry()}
 }
 
 func (reg *Registry) manageAI(w http.ResponseWriter, r *http.Request) {

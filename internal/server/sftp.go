@@ -276,6 +276,7 @@ func (api *FileAPI) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/sftp/mkfile", api.Mkfile)
 	// 目录/文件递归打包下载(zip)
 	mux.HandleFunc("GET /api/sftp/archive", api.Archive)
+	mux.HandleFunc("POST /api/sftp/extract", api.Extract)
 	// 远端资源监控(读 /proc)
 	mux.HandleFunc("GET /api/sftp/monitor", api.Monitor)
 	// 递归搜索文件名 / 文件内容(komari 的 Search 行)
@@ -892,6 +893,34 @@ func (api *FileAPI) Archive(w http.ResponseWriter, r *http.Request) {
 		panic(http.ErrAbortHandler)
 	}
 	log.Printf("[sftp] archive ok host=%s path=%s files=%d bytes=%d", s.Spec.Host, remote, n, total)
+}
+
+// Extract 将单个压缩包解压到同级新目录，不接受任意目标路径。
+func (api *FileAPI) Extract(w http.ResponseWriter, r *http.Request) {
+	s, err := api.withSftp(r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	var req struct {
+		Path string `json:"path"`
+		Name string `json:"name"`
+	}
+	if !decodeRequest(w, r, 16<<10, &req) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
+	defer cancel()
+	files, err := s.Extract(ctx, req.Path, req.Name)
+	if err != nil {
+		if errors.Is(err, sshx.ErrSizeLimit) {
+			writeBodyError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "解压失败: " + err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "files": files, "path": path.Join(path.Dir(req.Path), req.Name)})
 }
 
 // ---- 资源监控 ----

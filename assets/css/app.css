@@ -368,6 +368,7 @@ select option { background: var(--panel); color: var(--text); }
 .ftp-item .ftp-item-more .btn:disabled { opacity: .35; cursor: not-allowed; }
 .ftp-empty { padding: 18px; text-align:center; color: var(--muted); font-size: 13px; }
 .ftp-parent { color: var(--muted); }
+#ftp-extract { overflow-wrap: anywhere; }
 .ftp-create-row { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 6px; background: var(--accent-soft); margin: 2px 0; }
 .ftp-create-row input { flex: 1; min-width: 0; padding: 4px 6px; font-size: 13px; background: rgba(1,4,9,.7); border: 1px solid var(--accent); border-radius: 5px; color: var(--text); outline: none; }
 .ftp-rename-input { flex: 1; min-width: 0; padding: 3px 6px; font-size: 13px; background: rgba(1,4,9,.7); border: 1px solid var(--accent); border-radius: 5px; color: var(--text); outline: none; }
@@ -782,7 +783,7 @@ select option { background: var(--panel); color: var(--text); }
 .ftp-drop-hint { width: 100%; text-align: center; padding: 3px; font-size: 11px; }
 #ftp-dropzone { min-height: 30px; border: 1px dashed transparent; border-radius: 6px; }
 #ftp-dropzone.dragover { border-color: var(--accent); background: var(--accent-soft); color: var(--text); }
-.ftp-context { position: fixed; z-index: 180; min-width: 180px; padding: 5px; background: var(--panel); border: 1px solid var(--border-strong); border-radius: 8px; box-shadow: var(--shadow-lg); }
+.ftp-context { position: fixed; z-index: 180; max-height: calc(100dvh - 12px); overflow-y: auto; min-width: 180px; padding: 5px; background: var(--panel); border: 1px solid var(--border-strong); border-radius: 8px; box-shadow: var(--shadow-lg); }
 .ftp-context button { display: block; width: 100%; padding: 8px 10px; color: var(--text); background: transparent; border: 0; border-radius: 5px; text-align: left; cursor: pointer; font-size: 13px; }
 .ftp-context button:hover { background: var(--accent-soft); }
 .ftp-upload-progress { display: flex; align-items: center; gap: 8px; padding: 5px 0; font-size: 11px; color: var(--muted); }

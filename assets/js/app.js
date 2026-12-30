@@ -72,7 +72,7 @@
       }
       connRevision = raw;
       list.forEach(function (c) {
-        if (c.authType !== 'password' || c.savePass !== true) clearSavedPass(c.id);
+        if ((c.authType !== 'password' && c.authType !== 'ttyd') || c.savePass !== true) clearSavedPass(c.id);
       });
       return list;
     } catch (e) { return []; }
@@ -219,7 +219,7 @@
     el('nav-ai').addEventListener('click', openAIManager);
     el('btn-import').addEventListener('click', importLocalData);
     el('btn-export').addEventListener('click', exportLocalData);
-    el('nav-quick').addEventListener('click', function () { el('h-host').focus(); });
+    el('nav-quick').addEventListener('click', function () { el(el('h-protocol').value === 'ttyd' ? 'h-ttyd-url' : 'h-host').focus(); });
     el('conn-search').addEventListener('input', function () {
       el('conn-list').innerHTML = connListHtml(this.value);
       bindConnList();
@@ -240,23 +240,50 @@
         (query ? '试试其他名称、主机地址或用户名。' : '填写右侧连接信息,成功连接后会自动保存。') + '</p></div>';
     }
     return conns.map(function (c) {
+      var web = c.authType === 'ttyd';
+      var target = web ? c.host : c.user + '@' + c.host + ':' + (c.port || 22);
       return '<article class="conn-card" data-id="' + esc(c.id) + '" tabindex="0" aria-label="连接 ' + esc(c.name || c.host) + '">' +
-        '<div class="conn-card-head"><span class="server-icon">' + uiIcon('server') + '</span><div class="conn-identity"><div class="name">' + esc(c.name || c.host) + '</div><span class="conn-protocol">SSH CONNECTION</span></div><span class="conn-open">' + uiIcon('arrow') + '</span></div>' +
-        '<div class="host" title="' + esc(c.user + '@' + c.host + ':' + (c.port || 22)) + '">' + esc(c.user) + '@' + esc(c.host) + ':' + esc(c.port || 22) + '</div>' +
-        '<div class="conn-card-footer"><div class="conn-tags"><span class="badge' + (c.authType === 'key' ? ' badge-key' : '') + '">' + uiIcon(c.authType === 'key' ? 'key' : 'lock') + (c.authType === 'key' ? '密钥认证' : '密码认证') + '</span>' +
+        '<div class="conn-card-head"><span class="server-icon">' + uiIcon('server') + '</span><div class="conn-identity"><div class="name">' + esc(c.name || c.host) + '</div><span class="conn-protocol">' + (web ? 'ttyd · WEB TERMINAL' : 'SSH CONNECTION') + '</span></div><span class="conn-open">' + uiIcon('arrow') + '</span></div>' +
+        '<div class="host" title="' + esc(target) + '">' + esc(target) + '</div>' +
+        '<div class="conn-card-footer"><div class="conn-tags"><span class="badge' + (c.authType === 'key' ? ' badge-key' : '') + '">' +
+          (web ? (c.user ? 'Basic 认证' : '无 Basic 认证') : c.authType === 'key' ? '密钥认证' : '密码认证') + '</span>' +
           (c.command ? '<span class="badge badge-cmd">' + uiIcon('terminal') + ' 初始命令</span>' : '') + '</div>' +
-          '<div class="actions"><button class="btn sm act-link" data-act="link" title="生成快捷链接" aria-label="生成快捷链接">' + uiIcon('link') + '</button>' +
+          '<div class="actions">' + (web ? '' : '<button class="btn sm act-link" data-act="link" title="生成快捷链接" aria-label="生成快捷链接">' + uiIcon('link') + '</button>') +
           '<button class="btn sm act-edit" data-act="edit" title="编辑连接" aria-label="编辑连接">' + uiIcon('edit') + '</button>' +
           '<button class="btn sm danger act-del" data-act="del" title="删除连接" aria-label="删除连接">' + uiIcon('trash') + '</button></div></div></article>';
     }).join('');
   }
 
+  // Separate controls prevent an SSH password, key or startup command from
+  // being sent accidentally when switching to a web terminal.
+  function protocolField(prefix, web) {
+    return '<div class="field"><label for="' + prefix + '-protocol">连接方式</label>' +
+      '<select id="' + prefix + '-protocol"><option value="ssh">SSH</option>' +
+      '<option value="ttyd"' + (web ? ' selected' : '') + '>ttyd · Web 终端</option></select></div>';
+  }
+
+  function ttydFields(prefix, conn, pass) {
+    var web = conn && conn.authType === 'ttyd';
+    function field(id, label, value, hint) {
+      var key = prefix + '-ttyd-' + id;
+      return '<div class="field"><label for="' + key + '">' + label + '</label><input type="' + (id === 'pass' ? 'password' : 'text') +
+        '" id="' + key + '" value="' + esc(value) + '" placeholder="' + hint + '" spellcheck="false" autocomplete="' + (id === 'pass' ? 'new-password' : 'off') + '"></div>';
+    }
+    return '<div id="' + prefix + '-ttyd-fields"' + (web ? '' : ' hidden') + '>' +
+      field('url', 'ttyd 页面地址', web ? conn.host : '', 'https://terminal.example.com/console/') +
+      field('user', 'Basic 用户名（可选）', web ? conn.user : '', '不是 VPS 登录用户名') +
+      field('pass', 'Basic 密码（可选）', web ? pass : '', '未启用 Basic 认证时留空') +
+      '<label class="checkline"><input type="checkbox" id="' + prefix + '-ttyd-save"' + (web && conn.savePass ? ' checked' : '') + '> 在本浏览器保存 Basic 密码</label>' +
+      '<p class="hint">无需 SSH。AI 需要可写的独立 sh/bash 终端（-W），不支持共享会话、SFTP 或资源条。公网请使用 HTTPS。</p></div>';
+  }
+
   function homeFormHtml() {
     return '<div class="home-form">' +
-      '<div class="home-form-head"><span class="quick-icon">' + uiIcon('terminal') + '</span><div><h2>快速连接</h2><p>下一站,你的服务器。</p></div><span class="ssh-pill">SSH</span></div>' +
+      '<div class="home-form-head"><span class="quick-icon">' + uiIcon('terminal') + '</span><div><h2>快速连接</h2><p>下一站,你的服务器。</p></div><span class="ssh-pill" id="h-protocol-badge">SSH</span></div>' +
       '<div class="err-banner" id="home-err" style="display:none"></div>' +
       '<div class="form-section-label"><span>01</span> 连接信息</div>' +
       '<div class="field"><label for="h-name">连接名称 <span class="optional">可选</span></label><input type="text" id="h-name" placeholder="例如:生产环境 · 东京" autocomplete="off"></div>' +
+      protocolField('h', false) + ttydFields('h') + '<div id="h-ssh-fields">' +
       '<div class="field"><label for="h-host">主机地址</label><input type="text" id="h-host" placeholder="192.0.2.1 或 server.example.com" autocomplete="off" spellcheck="false"></div>' +
       '<div class="home-form-grid"><div class="field"><label for="h-user">用户名</label><input type="text" id="h-user" value="root" autocomplete="off" spellcheck="false"></div><div class="field"><label for="h-port">端口</label><input type="number" id="h-port" min="1" max="65535" value="22"></div></div>' +
       '<div class="form-section-label"><span>02</span> 身份验证</div>' +
@@ -265,11 +292,27 @@
       '<div id="h-keywrap" class="field" style="display:none"><label for="h-key">SSH 私钥</label><input type="file" id="h-keyfile" aria-label="选择私钥文件" accept=".pem,.key,.ppk,.id_rsa,.id_ed25519"><textarea id="h-key" rows="5" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea><div class="field key-passphrase"><label for="h-passphrase">私钥口令 <span class="optional">可选</span></label><input type="password" id="h-passphrase" autocomplete="new-password"></div></div>' +
       '<details class="connection-options"><summary>连接选项 <span>可选</span></summary><div class="field"><label for="h-cmd">连接后执行的命令</label><input type="text" id="h-cmd" placeholder="cd /var/www && ls" autocomplete="off"></div></details>' +
       '<label class="checkline"><input type="checkbox" id="h-savepass" checked> 保存凭据 <span>密码/私钥仅在勾选后保存在本浏览器</span></label>' +
-      '<div class="home-form-actions"><button class="btn primary btn-lg" id="h-connect">' + uiIcon('terminal') + '<span>连接服务器</span>' + uiIcon('arrow') + '</button></div>' +
-      '<div class="form-security">' + uiIcon('shield') + '<span>SSH 加密传输 · 凭据按上方开关保存</span></div></div>';
+      '</div><div class="home-form-actions"><button class="btn primary btn-lg" id="h-connect">' + uiIcon('terminal') + '<span>连接服务器</span>' + uiIcon('arrow') + '</button></div>' +
+      '<div class="form-security">' + uiIcon('shield') + '<span id="h-security">SSH 加密传输 · 凭据按上方开关保存</span></div></div>';
+  }
+
+  function bindProtocol(prefix) {
+    var select = el(prefix + '-protocol');
+    function update() {
+      var web = select.value === 'ttyd';
+      el(prefix + '-ssh-fields').hidden = web;
+      el(prefix + '-ttyd-fields').hidden = !web;
+      if (prefix === 'h') {
+        el('h-protocol-badge').textContent = web ? 'ttyd' : 'SSH';
+        el('h-security').textContent = web ? '由网关连接 ttyd · 请核对目标网址' : 'SSH 加密传输 · 凭据按上方开关保存';
+      }
+    }
+    select.addEventListener('change', update);
+    update();
   }
 
   function bindHomeForm() {
+    bindProtocol('h');
     el('h-auth').addEventListener('change', function () {
       var key = el('h-auth').value === 'key';
       el('h-keywrap').style.display = key ? '' : 'none';
@@ -285,13 +328,14 @@
     });
     el('h-connect').addEventListener('click', quickConnect);
     // 回车提交
-    ['h-name', 'h-host', 'h-user', 'h-port', 'h-pass', 'h-cmd', 'h-passphrase'].forEach(function (id) {
+    ['h-name', 'h-host', 'h-user', 'h-port', 'h-pass', 'h-cmd', 'h-passphrase', 'h-ttyd-url', 'h-ttyd-user', 'h-ttyd-pass'].forEach(function (id) {
       el(id).addEventListener('keydown', function (e) { if (e.key === 'Enter') quickConnect(); });
     });
   }
 
   // 主区快速连接:保存(成功连上后)→ 新标签页打开 → 表单文字保留
   function hostIdentity(spec) {
+    if (spec.authType === 'ttyd') return 'ttyd:' + spec.host;
     return JSON.stringify([String(spec.host).trim().toLowerCase().replace(/\.$/, ''), Number(spec.port || 22)]);
   }
 
@@ -356,6 +400,16 @@
   }
 
   async function requestSession(spec, stillOpen) {
+    if (spec.authType === 'ttyd') {
+      var web = await postSession({ authType: 'ttyd', host: spec.host, user: spec.user, password: spec.password });
+      if (!web.ok || !web.j.token) throw new Error(web.j.error || 'ttyd 连接失败');
+      if (!stillOpen() || web.j.transport !== 'ttyd' || web.j.host !== spec.host || web.j.user !== spec.user) {
+        releaseSession('session', web.j.token);
+        if (!stillOpen()) return null;
+        throw new Error('ttyd 连接目标不一致');
+      }
+      return web.j;
+    }
     var pin = knownFingerprint(spec);
     var supplied = spec.fingerprint;
     if (supplied !== undefined && supplied !== '') matchFingerprint(pin, supplied);
@@ -406,8 +460,8 @@
     if (JSON.stringify(state.conns[i]) !== JSON.stringify(existing || undefined)) {
       throw new Error('连接已在其他窗口修改或删除，请重新打开编辑器');
     }
-    conn.fingerprint = resolveFingerprint(spec, state.conns);
-    conn.hasPass = conn.authType === 'password';
+    conn.fingerprint = conn.authType === 'ttyd' ? '' : resolveFingerprint(spec, state.conns);
+    conn.hasPass = conn.authType === 'password' || conn.authType === 'ttyd';
     if (conn.savePass && !conn.hasPass) {
       conn.privateKey = spec.privateKey;
       conn.passphrase = spec.passphrase || '';
@@ -424,10 +478,33 @@
     }
   }
 
+  function ttydForm(prefix, existing) {
+    var host = el(prefix + '-ttyd-url').value.trim();
+    var user = el(prefix + '-ttyd-user').value.trim();
+    var pass = el(prefix + '-ttyd-pass').value;
+    var url;
+    try { url = new URL(host); } catch (_) { /* report below */ }
+    if (!url || !/^https?:\/\//i.test(host) || /[?#%\\\s]/.test(host) || url.username || url.password || /\/\.{1,2}(?:\/|$)/.test(host)) {
+      throw new Error('请填写完整的 ttyd 页面网址，不含账号、密码、查询参数或锚点');
+    }
+    if (user.includes(':') || (!user && pass)) throw new Error('请核对 Basic 用户名和密码，无认证时两项均留空');
+    host = url.href.replace(/\/$/, '');
+    var conn = { id: existing ? existing.id : uid(), name: el(prefix + '-name').value.trim() || host,
+      host: host, user: user, port: 0, authType: 'ttyd', command: '', savePass: !!user && el(prefix + '-ttyd-save').checked };
+    return { conn: conn, spec: Object.assign({}, conn, { password: pass }) };
+  }
+
   var quickPending = false;
   function quickConnect() {
     var errBox = el('home-err');
     errBox.style.display = 'none';
+    if (el('h-protocol') && el('h-protocol').value === 'ttyd') {
+      try {
+        var web = ttydForm('h');
+        connectAndSave(web.spec, web.conn, errBox);
+      } catch (err) { showErr(errBox, err.message); }
+      return;
+    }
     var name = el('h-name').value.trim();
     var host = el('h-host').value.trim();
     var user = el('h-user').value.trim() || 'root';
@@ -453,13 +530,16 @@
       spec.password = password;
     }
 
+    connectAndSave(spec, { id: uid(), name: name || host, host: host, port: port, user: user,
+      authType: authType, command: command, savePass: savePass }, errBox);
+  }
+
+  function connectAndSave(spec, conn, errBox) {
     if (quickPending) return;
     quickPending = true;
     requestSession(spec, function () { return el('home-err') === errBox; })
       .then(function (session) {
         if (!session) return;
-        var conn = { id: uid(), name: name || host, host: host, port: port, user: user,
-          authType: authType, command: command, savePass: savePass };
         try {
           saveConnection(conn, spec);
           // 直接附着已认证的会话；另开窗口将再次拨号，白占一个会话名额。
@@ -483,16 +563,17 @@
       '<div class="err-banner" id="editor-err" style="display:none"></div>' +
       '<div class="field"><label>名称(可留空,默认用主机名)</label>' +
       '<input type="text" id="f-name" placeholder="例如:我的 VPS" value="' + esc(f.name || '') + '"></div>' +
+      protocolField('f', f.authType === 'ttyd') + ttydFields('f', f, savedPass) + '<div id="f-ssh-fields">' +
       '<div class="field"><label>主机地址</label>' +
-      '<input type="text" id="f-host" placeholder="example.com 或 1.2.3.4" value="' + esc(f.host) + '"></div>' +
+      '<input type="text" id="f-host" placeholder="example.com 或 1.2.3.4" value="' + esc(f.authType === 'ttyd' ? '' : f.host) + '"></div>' +
       '<div class="field" style="display:flex;gap:10px"><div style="flex:1"><label>用户名</label>' +
-      '<input type="text" id="f-user" value="' + esc(f.user || 'root') + '"></div>' +
+      '<input type="text" id="f-user" value="' + esc(f.authType === 'ttyd' ? 'root' : f.user || 'root') + '"></div>' +
       '<div style="width:110px"><label>端口</label><input type="number" id="f-port" min="1" max="65535" value="' + esc(f.port || 22) + '"></div></div>' +
       '<div class="field"><label>认证方式</label>' +
       '<select id="f-auth"><option value="password"' + (f.authType !== 'key' ? ' selected' : '') + '>密码</option>' +
       '<option value="key"' + (f.authType === 'key' ? ' selected' : '') + '>私钥</option></select></div>' +
       '<div id="auth-pass" class="field"><label>密码</label>' +
-      '<input type="password" id="f-pass" autocomplete="new-password" value="' + esc(savedPass) + '">' +
+      '<input type="password" id="f-pass" autocomplete="new-password" value="' + esc(f.authType === 'ttyd' ? '' : savedPass) + '">' +
       '<div class="hint">只有勾选保存凭据，密码或私钥才会存入本浏览器</div></div>' +
       '<div id="auth-key" class="field" style="display:' + (f.authType === 'key' ? '' : 'none') + '"><label>私钥(PEM/OPENSSH)</label>' +
       '<div class="hint">粘贴私钥内容,或选择本机私钥文件自动填入</div>' +
@@ -504,7 +585,7 @@
       '<button type="button" class="btn sm" id="f-key-clear" style="width:100%">清空</button></div></div></div>' +
       '<div class="field"><label>登录后自动执行命令(可选)</label>' +
       '<input type="text" id="f-cmd" placeholder="例如:cd /var/www && ls" value="' + esc(f.command || '') + '"></div>' +
-      '<label class="checkline"><input type="checkbox" id="f-savepass"' + (f.savePass ? ' checked' : '') + '> 保存凭据到本浏览器</label>' +
+      '<label class="checkline"><input type="checkbox" id="f-savepass"' + (f.savePass ? ' checked' : '') + '> 保存凭据到本浏览器</label></div>' +
       '<div class="footer">' +
       '<button class="btn" id="f-cancel">取消</button>' +
       '<button class="btn primary" id="f-conn">' + (existing ? '保存' : '连接') + '</button>' +
@@ -515,6 +596,10 @@
     var div = document.createElement('div');
     div.innerHTML = html;
     app.appendChild(div.firstChild);
+    bindProtocol('f');
+    if (f.authType === 'ttyd') {
+      el('f-ttyd-url').addEventListener('input', function () { el('f-ttyd-pass').value = ''; });
+    }
     enhancePasswordFields(el('editor-screen'));
 
     el('f-auth').addEventListener('change', function () {
@@ -549,6 +634,15 @@
   function submitEditor(existing) {
     var errBox = el('editor-err');
     errBox.style.display = 'none';
+    if (el('f-protocol') && el('f-protocol').value === 'ttyd') {
+      try {
+        var web = ttydForm('f', existing);
+        saveConnection(web.conn, web.spec, existing);
+        el('editor-screen').remove();
+        if (existing) renderHome(); else connect(web.conn.id);
+      } catch (err) { showErr(errBox, err.message); }
+      return;
+    }
     var host = el('f-host').value.trim();
     var user = el('f-user').value.trim();
     var port = parseInt(el('f-port').value, 10) || 22;
@@ -641,7 +735,10 @@
         }
         spec.password = getSavedPass(conn.id);
       } else {
-        spec.password = sessionPwd(conn.id);
+        if (conn.authType === 'ttyd' && conn.user && sessionPwdMap[conn.id] === undefined) {
+          openEditor(conn.id); return null;
+        }
+        spec.password = conn.authType === 'ttyd' && !conn.user ? '' : sessionPwd(conn.id);
       }
       if (spec.password === null) return null;
     }
@@ -680,7 +777,7 @@
       ? state.conns.map(function (c) {
           return '<button type="button" class="pick-row" data-id="' + esc(c.id) + '">' +
             '<span class="pick-name">' + esc(c.name || c.host) + '</span>' +
-            '<span class="pick-host">' + esc(c.user) + '@' + esc(c.host) + ':' + esc(c.port || 22) + '</span>' +
+            '<span class="pick-host">' + (c.authType === 'ttyd' ? 'ttyd · ' + esc(c.host) : esc(c.user) + '@' + esc(c.host) + ':' + esc(c.port || 22)) + '</span>' +
             '</button>';
         }).join('')
       : '<div class="muted" style="padding:10px">还没有保存的连接。先去首页新建一个。</div>';
@@ -720,6 +817,7 @@
     syncConns();
     var conn = state.conns.find(function (c) { return c.id === id; });
     if (!conn) return;
+    if (conn.authType === 'ttyd') return;
     if (conn.authType === 'key') {
       alert('密钥方式登录不支持生成快捷链接,请改用密码方式登录');
       return;
@@ -838,7 +936,7 @@
     // 已保存的密码从 webssh.pass.<id> 合并回来。
     var conns = state.conns.map(function (c) {
       var item = storedConn(c);
-      item.password = item.authType === 'password' && item.savePass === true ? getSavedPass(item.id) : '';
+      item.password = (item.authType === 'password' || item.authType === 'ttyd') && item.savePass === true ? getSavedPass(item.id) : '';
       return item;
     });
     var payload = {
@@ -890,7 +988,10 @@
       item.host = host;
       item.port = parseInt(item.port, 10) || 22;
       item.user = String(item.user == null ? '' : item.user);
-      item.authType = item.authType === 'key' ? 'key' : 'password';
+      if (item.authType === 'ttyd') {
+        item.port = 0; item.fingerprint = ''; item.command = '';
+        if (!/^https?:\/\//i.test(item.host) || /[?#%@\\\s]/.test(item.host)) return;
+      } else item.authType = item.authType === 'key' ? 'key' : 'password';
       item.name = (item.name == null || item.name === '') ? host : String(item.name);
       item.command = String(item.command == null ? '' : item.command);
       item.password = typeof src.password === 'string' ? src.password : '';
@@ -934,7 +1035,7 @@
       var rec = storedConn(item);
       if (!rec.id || takenIds[rec.id]) rec.id = uid();   // id 冲突就换新的,绝不覆盖已有记录
       takenIds[rec.id] = true;
-      if (rec.authType === 'password') {
+      if (rec.authType === 'password' || rec.authType === 'ttyd') {
         rec.hasPass = item.hasPass === true || !!item.password;
         rec.savePass = item.savePass === true && rec.hasPass;
         if (rec.savePass) savePassToLS(rec.id, item.password); else clearSavedPass(rec.id);
@@ -1122,6 +1223,12 @@
   }
 
   function attachSession(tab, session) {
+    if (tab.spec.authType === 'ttyd') {
+      if (session.transport !== 'ttyd' || session.host !== tab.spec.host || session.user !== tab.spec.user) throw new Error('ttyd 会话目标不匹配');
+      tab.sess = session;
+      openTerminalSocket(tab);
+      return;
+    }
     var fp = checkedFingerprint(tab.spec.fingerprint);
     matchFingerprint(fp, session.fingerprint);
     if (tab.fingerprint) matchFingerprint(tab.fingerprint, fp);
@@ -1174,6 +1281,11 @@
     var tab = state.tabs.find(function (t) { return t.id === id; });
     if (!tab) return;
     state.activeTabId = id;
+    var web = tab.spec.authType === 'ttyd';
+    ['sftp-pane', 'btn-files', 'btn-monitor'].forEach(function (id) {
+      var node = el(id); if (node) node.style.display = web ? 'none' : '';
+    });
+    if (web && el('wb-resbar')) el('wb-resbar').style.display = 'none';
     state.active = tab.sess
       ? { spec: tab.spec, token: tab.sess.token, fingerprint: tab.fingerprint }
       : { spec: tab.spec };
@@ -1415,7 +1527,9 @@
 
   // ---------- AI 协作：仅原终端持有审批凭据，链接和回执不写入存储 ----------
   function aiReady(tab) {
-    return terminalVerified(tab) && tab.sess.reviewKey && tab.status === 'open' && tab.ws && tab.ws.readyState === WebSocket.OPEN;
+    var web = tab && tab.spec.authType === 'ttyd' && tab.sess && tab.sess.token && tab.sess.transport === 'ttyd' &&
+      tab.sess.host === tab.spec.host && tab.sess.user === tab.spec.user;
+    return (web || terminalVerified(tab)) && tab.sess.reviewKey && tab.status === 'open' && tab.ws && tab.ws.readyState === WebSocket.OPEN;
   }
 
   function aiPending(tab) {
@@ -1547,6 +1661,7 @@
     var tab = activeTab();
     if (!aiReady(tab) && !(tab && tab.ai && tab.ai.link)) return;
     if (!tab.ai) tab.ai = { seq: 0 };
+    el('ai-ttyd-note').hidden = tab.spec.authType !== 'ttyd';
     el('ai-access').value = 'review';
     el('ai-access').onchange = describeAIGrant;
     describeAIGrant();
@@ -1639,6 +1754,7 @@
   }
 
   function aiTarget(tab) {
+    if (tab.spec.authType === 'ttyd') return 'ttyd · ' + tab.spec.host;
     return tab.spec.user + '@' + tab.spec.host + ':' + (tab.spec.port || 22);
   }
 
@@ -2085,7 +2201,7 @@
   function renderTabStatus(tab) {
     if (tab.status === 'open') setStatus('已连接 ' + tab.spec.host, false);
     else if (tab.status === 'connecting' && tab.ws) setStatus('正在连接终端（WebSocket）...', false);
-    else if (tab.status === 'connecting') setStatus('正在建立 SSH 会话...', false);
+    else if (tab.status === 'connecting') setStatus(tab.spec.authType === 'ttyd' ? '正在连接 ttyd…' : '正在建立 SSH 会话...', false);
     else setStatus((tab.status === 'closed' ? '连接已断开' : '连接失败: ' + tab.error) + '，在终端按回车重连', true);
   }
 
@@ -2100,6 +2216,7 @@
   // 仅在终端认证后连接，复用范围包括完整指纹。切换目标即释放旧会话。
   function openFileManager(spec, embedded) {
     var tab = activeTab();
+    if (spec.authType === 'ttyd') return;
     if (!terminalVerified(tab) || ftpSpecKey(spec) !== ftpSpecKey(tab.spec)) {
       if (!embedded) setStatus('请先完成终端主机指纹校验和登录', true);
       return;
@@ -2613,7 +2730,7 @@
   }
 
   // 右键菜单:文件/目录上(komari 分流)——目录:打开/刷新此目录;
-  // 文件:(单选)编辑 + 下载;随后 复制(计数)/复制路径/剪切(计数),目录才有"粘贴到此目录";
+  // 文件:(单选)编辑、压缩包解压 + 下载;随后 复制(计数)/复制路径/剪切(计数),目录才有"粘贴到此目录";
   // (单选)重命名 + 权限;删除(destructive, 计数)。
   function ftpContextFileItems(path) {
     var ftp = state.ftp;
@@ -2630,6 +2747,9 @@
       items.push({ act: 'opendir', label: '刷新此目录', path: path, sepBefore: true });
     } else {
       if (n === 1) items.push({ act: 'edit', label: '编辑', path: path });
+      if (n === 1 && ftpExtractName(hit)) {
+        items.push({ act: 'extract', label: ftp.extracting ? '解压中…' : '解压缩…', path: path, disabled: !!ftp.extracting });
+      }
       items.push({ act: 'download', label: n > 1 ? '下载 (' + n + ')' : '下载', path: path, sepBefore: items.length > 0 });
     }
     items.push({ sep: true });
@@ -2687,6 +2807,7 @@
     var ftp = state.ftp; if (!ftpReady()) return;
     var sel = selectedFtpPaths();
     if (act === 'download') { if (path) ftpDownload(path); else sel.forEach(ftpDownload); }
+    if (act === 'extract') ftpExtract(path);
     if (act === 'edit') { var p = path || sel[0]; if (p) { var en = ftp.entries.filter(function (e) { return e.path === p; })[0]; ftpEdit(p, en ? en.size : 0); } }
     if (act === 'rename') { var rp = path || sel[0]; if (rp) ftpRename(rp); }
     if (act === 'del') { var list = path ? [path] : sel; if (!list.length) return; if (!confirm('删除 ' + list.length + ' 项?')) return; list.forEach(ftpDelete); }
@@ -2836,6 +2957,70 @@
     window.open(url, '_blank');
   }
 
+  // 复合后缀要整体去掉，单独的 .gz/.bz2 则保留原文件扩展名。
+  function ftpExtractName(entry) {
+    if (!entry || entry.isDir || (entry.mode && entry.mode[0] !== '-')) return '';
+    var name = entry.name || entry.path.split('/').pop();
+    var base = name.replace(/\.(zip|tar(?:\.gz|\.bz2)?|tgz|tbz2?|gz|bz2)$/i, '');
+    if (base === name) return '';
+    return !base || base === '.' || base === '..' ? '解压文件' : base;
+  }
+
+  function ftpExtract(path) {
+    var ftp = state.ftp, wrap = el('ftp-uploads');
+    if (!ftpReady() || !wrap || ftp.extracting) return;
+    var entry = ftp.entries.find(function (e) { return e.path === path; });
+    var suggested = ftpExtractName(entry);
+    if (!suggested) return;
+    var old = el('ftp-extract'); if (old) old.remove();
+    var dir = ftp.cwd;
+    var form = document.createElement('form');
+    form.id = 'ftp-extract';
+    form.innerHTML = '<div class="ftp-search-status muted" role="status"></div>' +
+      '<div class="ftp-create-row">' +
+        '<input aria-label="解压到新文件夹" placeholder="新文件夹名称" autocomplete="off" spellcheck="false" required>' +
+        '<button class="btn xs primary" type="submit">解压</button>' +
+        '<button class="btn xs" type="button">取消</button>' +
+      '</div>';
+    wrap.appendChild(form);
+    var input = form.querySelector('input'), row = form.querySelector('.ftp-create-row');
+    var status = form.querySelector('[role="status"]');
+    var hint = '将 ' + entry.name + ' 解压到同级新文件夹（不覆盖已有内容）';
+    status.textContent = hint;
+    input.value = suggested;
+    input.focus(); input.select();
+    form.querySelector('[type="button"]').onclick = function () { form.remove(); };
+    input.onkeydown = function (e) {
+      if (e.key === 'Escape') { e.preventDefault(); form.remove(); }
+      e.stopPropagation();
+    };
+    form.onsubmit = function (e) {
+      e.preventDefault();
+      if (state.ftp !== ftp || !form.isConnected || ftp.extracting || ftp.cwd !== dir) return;
+      var name = input.value.trim();
+      if (!name || name === '.' || name === '..' || /[\\/:\0]/.test(name)) {
+        showFtpErr('请输入有效的新文件夹名称'); return;
+      }
+      ftp.extracting = true;
+      row.style.display = 'none';
+      status.textContent = '正在解压 ' + entry.name + '…';
+      var request = ftpApi('POST', '/api/sftp/extract?token=' + encodeURIComponent(ftp.token), { path: path, name: name });
+      handleFtpResult(ftp, request, function (j) {
+        ftp.extracting = false;
+        status.textContent = '已解压到 ' + j.path + '（' + j.files + ' 个文件）';
+        setTimeout(function () { form.remove(); }, 4000);
+        // 不抢占解压期间发起的目录跳转。
+        if (ftp.cwd === dir && (!ftp.listRequest || ftp.listTarget === dir)) ftpList(dir);
+      }, function (msg) {
+        ftp.extracting = false;
+        if (ftp.cwd !== dir || (ftp.listRequest && ftp.listTarget !== dir)) form.remove();
+        status.textContent = hint;
+        row.style.display = '';
+        showFtpErr(msg);
+      });
+    };
+  }
+
   function ftpStartCreate(kind) {
     var ftp = state.ftp;
     if (!ftp) return;
@@ -2882,19 +3067,25 @@
 
   function ftpList(dir) {
     var ftp = state.ftp; if (!ftpReady()) return;
+    var extract = el('ftp-extract');
+    if (extract && !ftp.extracting && dir !== ftp.cwd) extract.remove();
     var body = el('ftp-body');
     if (body) body.innerHTML = '<div class="muted" style="padding:16px">加载中...</div>';
     var request = ftpApi('GET', '/api/sftp/list?token=' + encodeURIComponent(ftp.token) + '&path=' + encodeURIComponent(dir || ''));
     ftp.listRequest = request;
+    ftp.listTarget = dir;
     handleFtpResult(ftp, request, function (j) {
       if (ftp.listRequest !== request) return;
+      ftp.listRequest = null;
       ftp.cwd = j.path || dir || '/';
       ftp.entries = j.entries || [];
       // 换目录后旧选中项可能已不存在,先清掉,避免复制/删除打到失效路径
       ftp.selected = filterStaleSelection(ftp.entries, ftp.selected);
       if (el('ftp-body')) renderFtp();
     }, function (msg) {
-      if (ftp.listRequest === request) showFtpErr(msg);
+      if (ftp.listRequest !== request) return;
+      ftp.listRequest = null;
+      showFtpErr(msg);
     });
   }
 
