@@ -7,7 +7,7 @@ const APP = fs.readFileSync('assets/js/app.js', 'utf8');
 const CSS = fs.readFileSync('assets/css/app.css', 'utf8');
 
 function homeSandbox(conns) {
-  const sandbox = { state: { conns } };
+  const sandbox = { state: { conns }, app: { dataset: { version: 'v1.2.3 (2027-01-01T00:00:00Z)' } } };
   vm.createContext(sandbox);
   const toolStart = APP.indexOf('function esc(s) {');
   const toolEnd = APP.indexOf('function uid()', toolStart);
@@ -27,6 +27,15 @@ const CONNS = [
 test('[首页] 保留原背景图,不引入在线字体或图片依赖', () => {
   assert.match(CSS, /url\("\/assets\/img\/background\.jpg\?v=1"\)/);
   assert.doesNotMatch(CSS, /@import|url\(\s*["']?https?:\/\/|fonts\.googleapis/);
+});
+
+test('[应用版本] 显示安装包标签，悬停可看构建时间，本地构建保留 dev 标识', () => {
+  const s = homeSandbox([]);
+  const label = s.brandLabel();
+  assert.match(label, /class="app-version"[^>]*>v1\.2\.3<\/small>/);
+  assert.ok(label.includes('title="当前版本：' + s.app.dataset.version + '"'));
+  s.app.dataset.version = '0.1.0 (dev)';
+  assert.match(s.brandLabel(), />0\.1\.0 \(dev\)<\/small>/);
 });
 
 test('[首页] 背景与空状态插图均可由网关本地加载', () => {
@@ -95,7 +104,7 @@ test('[首页] 两个协议入口切换快速连接并聚焦对应地址，导�
     'h-ttyd-url': { focus() { focus = 'h-ttyd-url'; } }
   };
   Object.assign(s, {
-    app: {}, loadConns: () => [], closeAllTabs: noop, closeFtp: noop, openAIManager: noop,
+    loadConns: () => [], closeAllTabs: noop, closeFtp: noop, openAIManager: noop,
     importLocalData: noop, exportLocalData: noop, bindConnList: noop, bindHomeForm: noop, enhancePasswordFields: noop,
     el: id => nodes[id] || { addEventListener(event, fn) { if (event === 'click') clicks[id] = fn; } }
   });

@@ -168,6 +168,12 @@
     return '<svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">' + paths[name] + '</svg>';
   }
 
+  function brandLabel() {
+    var build = app.dataset.version;
+    var version = build.endsWith(' (dev)') ? build : build.split(' ')[0];
+    return '<span class="brand-label">WebSSH<small class="app-version" title="当前版本：' + esc(build) + '">' + esc(version) + '</small></span>';
+  }
+
   // ---------- 渲染 ----------
   var app = el('app');
   window.addEventListener('resize', refitActiveTerminal);
@@ -191,7 +197,7 @@
     app.className = 'home-app';
     app.innerHTML =
       '<header class="home-nav">' +
-        '<div class="brand"><span class="brand-mark">' + uiIcon('terminal') + '</span>WebSSH</div>' +
+        '<div class="brand"><span class="brand-mark">' + uiIcon('terminal') + '</span>' + brandLabel() + '</div>' +
         '<nav aria-label="工作区工具">' +
           '<button class="btn" id="nav-quick" aria-label="快速连接" title="快速连接">' + uiIcon('bolt') + '<span>快速连接</span></button>' +
           '<button class="btn" id="btn-import" aria-label="导入数据" title="从 JSON 备份恢复连接和命令，不上传到服务端">' + uiIcon('upload') + '<span>导入数据</span></button>' +
@@ -1169,7 +1175,7 @@
 
     app.innerHTML =
       '<div class="topbar">' +
-      '<button class="btn" id="btn-back">‹ 返回</button><span class="workbench-brand">' + uiIcon('terminal') + ' WebSSH</span>' +
+      '<button class="btn" id="btn-back">‹ 返回</button><span class="workbench-brand">' + uiIcon('terminal') + brandLabel() + '</span>' +
       '<span class="spacer"></span>' +
       '<button class="btn" id="btn-search" title="搜索回滚缓冲 (Ctrl+F)">' + uiIcon('search') + ' 搜索</button>' +
       '<button class="btn" id="btn-newtab" title="新建终端标签">' + uiIcon('plus') + ' 终端</button>' +

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html/template"
 	"io"
 	"io/fs"
 	"log"
@@ -275,6 +276,8 @@ func LimitRequests(next http.Handler, max int) http.Handler {
 	})
 }
 
+var indexPage = template.Must(template.ParseFS(assets.FS, "index.html"))
+
 // Handler 组装全部路由。
 func Handler(reg *Registry, fileReg *FileRegistry, version string, checkOrigin bool) http.Handler {
 	upgrader := baseUpgrader
@@ -301,16 +304,10 @@ func Handler(reg *Registry, fileReg *FileRegistry, version string, checkOrigin b
 			http.NotFound(w, r)
 			return
 		}
-		// 单页首页
-		b, err := assets.FS.ReadFile("index.html")
-		if err != nil {
-			http.Error(w, "index.html missing", http.StatusInternalServerError)
-			return
-		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		// 首页带版本号引用静态资源,HTML 本身必须每次回源,否则用户会卡在旧版本上
 		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write(b)
+		_ = indexPage.Execute(w, version)
 	})
 
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {

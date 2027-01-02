@@ -9,6 +9,19 @@ import (
 	"testing"
 )
 
+func TestIndexIncludesRunningVersion(t *testing.T) {
+	reg := NewRegistry(Config{})
+	defer reg.Shutdown()
+	files := NewFileRegistry()
+	defer files.Shutdown()
+	const version = "v1.2.3 (2027-01-01T00:00:00Z)"
+	rec := httptest.NewRecorder()
+	Handler(reg, files, version, true).ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
+	if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "no-store" || !strings.Contains(rec.Body.String(), `data-version="`+version+`"`) {
+		t.Fatal("首页应随当前网关返回安装版本，且不缓存旧版本")
+	}
+}
+
 // 200 + Accept-Encoding: gzip → 响应头带 Content-Encoding,内容可还原
 func TestGzip200(t *testing.T) {
 	body := strings.Repeat("hello world ", 500)

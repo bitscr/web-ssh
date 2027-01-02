@@ -5,10 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Web SSH</title>
 <link rel="stylesheet" href="/assets/vendor/xterm.css?v=1">
-<link rel="stylesheet" href="/assets/css/app.css?v=47">
+<link rel="stylesheet" href="/assets/css/app.css?v=48">
 </head>
 <body>
-<div id="app"></div>
+<div id="app" data-version="{{.}}"></div>
 <dialog id="ai-manager" aria-labelledby="ai-manager-title">
   <header><h2 id="ai-manager-title">AI 授权管理</h2><button class="btn sm" id="ai-manager-close" autofocus>关闭</button></header>
   <p>无需重连终端即可审批配对和命令。若 AI 刚发起请求，点「刷新」查看。延长不改变权限，撤销不会停止已批准的命令。</p>
@@ -78,6 +78,6 @@
 <script src="/assets/vendor/xterm-addon-fit.js?v=1"></script>
 <script src="/assets/vendor/xterm-addon-search.js?v=1"></script>
 <script src="/assets/js/password-visibility.js?v=1"></script>
-<script src="/assets/js/app.js?v=55"></script>
+<script src="/assets/js/app.js?v=56"></script>
 </body>
 </html>

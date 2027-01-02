@@ -18,6 +18,8 @@ curl -fsSL https://github.com/bitscr/web-ssh/releases/latest/download/install.sh
 
 部署完成后仅在服务器本机监听 `http://127.0.0.1:23456/`。请将域名的 HTTPS 反向代理指向 `127.0.0.1:23456`,然后通过该域名访问;不能再通过服务器公网 IP 直接访问该端口。
 
+安装或升级后，刷新首页即可在左上角的 WebSSH 标志旁查看当前运行的版本号。桌面端将鼠标悬停在版本号上还可查看构建时间。
+
 安装路径与系统服务:
 
 - 二进制: `/opt/web-ssh/webssh`
