@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strconv"
 	"sync"
 	"time"
@@ -182,11 +183,13 @@ func NewToken() string {
 	return hex.EncodeToString(b)
 }
 
-// 每次拨号的截止时间覆盖 TCP、密钥交换、认证以及后续的 PTY/SFTP 初始化。
-// ssh.ClientConfig.Timeout 单独使用时只限制 TCP 拨号。
-const setupTimeout = 6 * time.Second
+const (
+	setupTimeout = 6 * time.Second
+	// 终端首次连接和重试共用同一截止时间，给前端 15 秒超时留出响应时间。
+	terminalSetupTimeout = 12 * time.Second
+)
 
-func dialSSHClient(spec ConnSpec) (*ssh.Client, net.Conn, string, error) {
+func dialSSHClient(spec ConnSpec, deadline time.Time) (*ssh.Client, net.Conn, string, error) {
 	check, fp, err := makeHostKeyCallback(spec, nil)
 	if err != nil {
 		return nil, nil, "", err
@@ -221,8 +224,7 @@ func dialSSHClient(spec ConnSpec) (*ssh.Client, net.Conn, string, error) {
 	}
 
 	cfg := &ssh.ClientConfig{User: spec.User, Auth: auths, HostKeyCallback: check}
-	deadline := time.Now().Add(setupTimeout)
-	dialer := net.Dialer{Deadline: deadline}
+	dialer := net.Dialer{Timeout: setupTimeout, Deadline: deadline}
 	raw, err := dialer.Dial("tcp", spec.addr())
 	if err != nil {
 		return nil, nil, "", err
@@ -259,20 +261,44 @@ func Dial(spec ConnSpec, idle, lifetime time.Duration) (*Session, error) {
 			webTerminal: terminal, endpoint: ep, lifetime: ctx, cancel: cancel,
 			Stdin: terminal, Stdout: terminal, IdleTimeout: idle, MaxLifetime: lifetime, lastSeen: now, started: now}, nil
 	}
-	s, err := dialSSHTerminal(spec, idle, lifetime, "xterm-256color", ssh.TerminalModes{ssh.ECHO: 1})
-	if err == errPTYClosed {
-		// EOF 后原通道已不可用。仅在尚未发送 shell 请求时，用最小 PTY 参数重连一次。
-		return dialSSHTerminal(spec, idle, lifetime, "xterm", nil)
+	deadline := time.Now().Add(terminalSetupTimeout)
+	s, err := dialSSHTerminal(spec, idle, lifetime, deadline, false)
+	if err == errChannelClosed || err == errPTYClosed {
+		// 尚未请求 shell。仅 PTY 阶段断开时才改用兼容参数。
+		return dialSSHTerminal(spec, idle, lifetime, deadline, err == errPTYClosed)
 	}
 	return s, err
 }
 
-var errPTYClosed = fmt.Errorf("请求 PTY 时 SSH 通道已关闭（%w），请检查网络或服务端 PTY 配置", io.EOF)
+var (
+	errChannelClosed = fmt.Errorf("打开会话通道时 SSH 连接已断开（%w）", io.EOF)
+	errPTYClosed     = fmt.Errorf("请求 PTY 时 SSH 通道已关闭（%w），请检查网络或服务端 PTY 配置", io.EOF)
+)
 
-func dialSSHTerminal(spec ConnSpec, idle, lifetime time.Duration, term string, modes ssh.TerminalModes) (*Session, error) {
-	client, raw, fp, err := dialSSHClient(spec)
+func dialSSHTerminal(spec ConnSpec, idle, lifetime time.Duration, deadline time.Time, minimalPTY bool) (*Session, error) {
+	client, raw, fp, err := dialSSHClient(spec, deadline)
 	if err != nil {
 		return nil, err
+	}
+	ss, err := client.NewSession()
+	if err != nil {
+		_ = client.Close()
+		var refused *ssh.OpenChannelError
+		if errors.As(err, &refused) {
+			return nil, fmt.Errorf("SSH 服务器拒绝打开会话通道: %w", err)
+		}
+		// x/crypto 在等待通道确认时断线会返回 unexpected packet ... <nil>。
+		// 从已关闭的连接取回实际传输错误，不依赖库的错误文本。
+		if cause := client.Wait(); !errors.Is(cause, net.ErrClosed) {
+			err = cause
+		}
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			return nil, fmt.Errorf("打开 SSH 会话通道超时（终端初始化限时 %s）", terminalSetupTimeout)
+		}
+		if errors.Is(err, io.EOF) {
+			return nil, errChannelClosed
+		}
+		return nil, fmt.Errorf("打开 SSH 会话通道失败: %w", err)
 	}
 	ready := false
 	defer func() {
@@ -280,11 +306,6 @@ func dialSSHTerminal(spec ConnSpec, idle, lifetime time.Duration, term string, m
 			_ = client.Close()
 		}
 	}()
-	ss, err := client.NewSession()
-	if err != nil {
-		return nil, err
-	}
-
 	stdin, err := ss.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -298,13 +319,23 @@ func dialSSHTerminal(spec ConnSpec, idle, lifetime time.Duration, term string, m
 		return nil, err
 	}
 
+	term, modes := "xterm-256color", ssh.TerminalModes{ssh.ECHO: 1}
+	if minimalPTY {
+		term, modes = "xterm", nil
+	}
 	if err := ss.RequestPty(term, 35, 150, modes); err != nil {
+		if !time.Now().Before(deadline) {
+			return nil, fmt.Errorf("请求 PTY 超时（终端初始化限时 %s）", terminalSetupTimeout)
+		}
 		if errors.Is(err, io.EOF) {
 			return nil, errPTYClosed
 		}
 		return nil, fmt.Errorf("请求 PTY 失败: %w", err)
 	}
 	if err := ss.Shell(); err != nil {
+		if !time.Now().Before(deadline) {
+			return nil, fmt.Errorf("启动 shell 超时（终端初始化限时 %s）", terminalSetupTimeout)
+		}
 		return nil, fmt.Errorf("启动 shell 失败: %v", err)
 	}
 

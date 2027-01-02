@@ -77,7 +77,7 @@ func (s *SFTPSession) Close() error {
 
 // NewSFTP 完成同一套指纹校验，再启动 SFTP 子系统。
 func NewSFTP(spec ConnSpec) (*SFTPSession, error) {
-	sc, raw, fingerprint, err := dialSSHClient(spec)
+	sc, raw, fingerprint, err := dialSSHClient(spec, time.Now().Add(setupTimeout))
 	if err != nil {
 		return nil, err
 	}

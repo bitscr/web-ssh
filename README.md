@@ -177,7 +177,7 @@ go test -tags browser -run '^TestAIInBrowser$' -v -count=1 -timeout=120s ./inter
 | 已接收 TCP 连接 | 256 | `WEBSSH_MAX_HTTP_CONNECTIONS` |
 
 - 非正数或无效配置回退默认值。会话或请求满额返回 `429`；TCP 满额暂停接收新连接。
-- 每次 SSH 拨号到 PTY/SFTP 初始化共用 6 秒。仅当申请 PTY 时收到 EOF，网关才会重新连接并校验主机指纹，改用 `xterm` 和服务端默认终端设置重试一次。服务端明确拒绝 PTY 或已请求启动 shell 时不自动重试。
+- SSH 终端从拨号到启动 shell 共限时 12 秒，含最多一次重试。单次 TCP 拨号最多 6 秒；SFTP 从拨号到初始化仍共限时 6 秒。打开会话通道或申请 PTY 时遇到 EOF，网关会重新连接并校验主机指纹；仅 PTY 阶段的 EOF 会改用 `xterm` 和服务端默认终端设置。服务端明确拒绝、初始化超时或已请求启动 shell 时不自动重试。
 - 终端未附着 WebSocket 1 分钟、终端空闲 10 分钟、SFTP 空闲 30 分钟或会话总寿命达到 3 小时后由巡检回收。终端和 SFTP 的巡检周期分别为 15 秒和 30 秒。
 - 单文件上传 512 MiB，下载和 ZIP 未压缩总量各 1 GiB，在线编辑 1 MiB。上传使用 multipart，先发送 `token` 和 `dir`，最后发送单个 `file`；网关流式写入远端临时文件，完成后才替换目标。已知大小超限返回 `413`，流式下载开始后才发现超限会中断传输。
 - 一键安装的 systemd 单元还设置 `MemoryMax=512M`、`CPUQuota=100%`、`TasksMax=256`、`LimitNOFILE=4096` 等限制。可通过 systemd drop-in 调整环境变量或资源配额。
