@@ -182,7 +182,7 @@ func NewToken() string {
 	return hex.EncodeToString(b)
 }
 
-// 一次截止时间覆盖 TCP、密钥交换、认证以及后续的 PTY/SFTP 初始化。
+// 每次拨号的截止时间覆盖 TCP、密钥交换、认证以及后续的 PTY/SFTP 初始化。
 // ssh.ClientConfig.Timeout 单独使用时只限制 TCP 拨号。
 const setupTimeout = 6 * time.Second
 
@@ -259,6 +259,17 @@ func Dial(spec ConnSpec, idle, lifetime time.Duration) (*Session, error) {
 			webTerminal: terminal, endpoint: ep, lifetime: ctx, cancel: cancel,
 			Stdin: terminal, Stdout: terminal, IdleTimeout: idle, MaxLifetime: lifetime, lastSeen: now, started: now}, nil
 	}
+	s, err := dialSSHTerminal(spec, idle, lifetime, "xterm-256color", ssh.TerminalModes{ssh.ECHO: 1})
+	if err == errPTYClosed {
+		// EOF 后原通道已不可用。仅在尚未发送 shell 请求时，用最小 PTY 参数重连一次。
+		return dialSSHTerminal(spec, idle, lifetime, "xterm", nil)
+	}
+	return s, err
+}
+
+var errPTYClosed = fmt.Errorf("请求 PTY 时 SSH 通道已关闭（%w），请检查网络或服务端 PTY 配置", io.EOF)
+
+func dialSSHTerminal(spec ConnSpec, idle, lifetime time.Duration, term string, modes ssh.TerminalModes) (*Session, error) {
 	client, raw, fp, err := dialSSHClient(spec)
 	if err != nil {
 		return nil, err
@@ -287,13 +298,11 @@ func Dial(spec ConnSpec, idle, lifetime time.Duration) (*Session, error) {
 		return nil, err
 	}
 
-	modes := ssh.TerminalModes{
-		ssh.ECHO:          1,
-		ssh.TTY_OP_ISPEED: 14400,
-		ssh.TTY_OP_OSPEED: 14400,
-	}
-	if err := ss.RequestPty("xterm-256color", 35, 150, modes); err != nil {
-		return nil, fmt.Errorf("请求 PTY 失败: %v", err)
+	if err := ss.RequestPty(term, 35, 150, modes); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, errPTYClosed
+		}
+		return nil, fmt.Errorf("请求 PTY 失败: %w", err)
 	}
 	if err := ss.Shell(); err != nil {
 		return nil, fmt.Errorf("启动 shell 失败: %v", err)

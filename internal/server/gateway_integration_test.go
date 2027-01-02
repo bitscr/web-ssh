@@ -28,10 +28,15 @@ import (
 // using the network outside loopback or any local SSH keys or remote files.
 func localSSH(t *testing.T) (sshx.ConnSpec, *atomic.Int32) {
 	t.Helper()
-	return localSSHWithExec(t, nil)
+	return localSSHWithHandlers(t, nil, nil)
 }
 
 func localSSHWithExec(t *testing.T, exec func(ssh.Channel, string)) (sshx.ConnSpec, *atomic.Int32) {
+	t.Helper()
+	return localSSHWithHandlers(t, exec, nil)
+}
+
+func localSSHWithHandlers(t *testing.T, exec func(ssh.Channel, string), terminal func(*ssh.Request) bool) (sshx.ConnSpec, *atomic.Int32) {
 	t.Helper()
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -76,6 +81,9 @@ func localSSHWithExec(t *testing.T, exec func(ssh.Channel, string)) (sshx.ConnSp
 						for req := range requests {
 							switch req.Type {
 							case "pty-req", "shell":
+								if terminal != nil && !terminal(req) {
+									return // close the channel without the normal success reply
+								}
 								_ = req.Reply(true, nil)
 							case "exec":
 								var payload struct{ Command string }
@@ -139,6 +147,56 @@ func serveSpec(t *testing.T, h http.Handler, route string, spec sshx.ConnSpec, w
 		t.Fatal(err)
 	}
 	return out
+}
+
+func TestPTYEOFRecoversWithMinimalTerminal(t *testing.T) {
+	var shells atomic.Int32
+	spec, auth := localSSHWithHandlers(t, nil, func(req *ssh.Request) bool {
+		if req.Type == "shell" {
+			shells.Add(1)
+			return true
+		}
+		var pty struct {
+			Term                         string
+			Columns, Rows, Width, Height uint32
+			Modes                        string
+		}
+		return ssh.Unmarshal(req.Payload, &pty) == nil && pty.Term == "xterm" && pty.Modes == "\x00"
+	})
+	h, reg, _ := gateway(t)
+	reply := serveSpec(t, h, "/api/session", spec, http.StatusOK)
+	if _, ok := reg.Get(reply["token"]); !ok || reply["fingerprint"] != spec.Fingerprint || auth.Load() != 2 || shells.Load() != 1 {
+		t.Fatalf("expected a single verified terminal after retry, auth=%d shells=%d", auth.Load(), shells.Load())
+	}
+}
+
+func TestTerminalRetryIsLimitedToPTYEOF(t *testing.T) {
+	for _, tc := range []struct {
+		name, failAt string
+		reject       bool
+		attempts     int32
+	}{
+		{"persistent EOF", "pty-req", false, 2},
+		{"explicit refusal", "pty-req", true, 1},
+		{"shell EOF", "shell", false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec, auth := localSSHWithHandlers(t, nil, func(req *ssh.Request) bool {
+				if req.Type != tc.failAt {
+					return true
+				}
+				if tc.reject {
+					_ = req.Reply(false, nil)
+				}
+				return false
+			})
+			h, reg, _ := gateway(t)
+			reply := serveSpec(t, h, "/api/session", spec, http.StatusUnprocessableEntity)
+			if auth.Load() != tc.attempts || reply["token"] != "" || len(reg.slots) != 0 {
+				t.Fatalf("auth=%d, slots=%d, reply=%v", auth.Load(), len(reg.slots), reply)
+			}
+		})
+	}
 }
 
 func TestAllEndpointsPinBeforeAuthentication(t *testing.T) {
