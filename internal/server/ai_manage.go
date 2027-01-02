@@ -33,8 +33,8 @@ func (l *aiLink) extend(expected time.Time) string {
 	return ""
 }
 
-// This separate, narrowly scoped capability only allows listing, extending
-// and revoking leases. It is never sent to the guest page or terminal API.
+// Per-link owner capability for lease management and pending reviews.
+// It is never sent to the guest page or terminal API.
 func (l *aiLink) managerCookie(r *http.Request) *http.Cookie {
 	host := r.Host
 	if h, _, err := net.SplitHostPort(host); err == nil {
@@ -61,9 +61,8 @@ func (reg *Registry) revokeAI(w http.ResponseWriter, r *http.Request, l *aiLink)
 	l.expires = time.Time{}
 	l.granted, l.pairCode, l.keyDigest = false, "", [sha256.Size]byte{}
 	l.managerDigest = [sha256.Size]byte{}
-	if !l.running() {
-		reg.finishAI(l)
-	}
+	l.notify()
+	reg.finishAI(l.session.Token)
 }
 
 type managedAI struct {
@@ -72,6 +71,7 @@ type managedAI struct {
 	Mode       string    `json:"mode"`
 	Expires    time.Time `json:"expires"`
 	NextExpiry time.Time `json:"nextExpiry"`
+	Pending    *aiJob    `json:"pending,omitempty"`
 }
 
 func (l *aiLink) summary() managedAI {
@@ -85,7 +85,7 @@ func (l *aiLink) summary() managedAI {
 	case l.paired():
 		mode = "已授权 · 当前账号全部权限"
 	case l.pairMode:
-		mode = "等待配对"
+		mode = "等待 AI 申请配对"
 	case l.checks:
 		mode = "已预批只读检查"
 	}
@@ -93,19 +93,32 @@ func (l *aiLink) summary() managedAI {
 	if s.AuthType == "ttyd" {
 		target = "ttyd · " + s.Host
 	}
-	return managedAI{l.managerID, target, mode, l.expires, l.nextExpiry()}
+	row := managedAI{ID: l.managerID, Target: target, Mode: mode, Expires: l.expires, NextExpiry: l.nextExpiry()}
+	if job := l.job; job != nil && job.State == "pending" {
+		// Snapshot before unlocking; never send execution results or history.
+		pending := *job
+		row.Pending = &pending
+		if job.Pairing {
+			row.Mode = "配对待审批"
+		}
+	}
+	return row
 }
 
 func (reg *Registry) manageAI(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Action         string    `json:"action"`
 		ID             string    `json:"id"`
+		Receipt        string    `json:"receipt"`
+		PairCode       string    `json:"pairCode"`
 		ExpectedExpiry time.Time `json:"expectedExpiry"`
 	}
 	if !decodeAI(w, r, &req) {
 		return
 	}
-	if r.Header.Get("X-WebSSH-Manage") != "1" || (req.Action != "list" && req.Action != "extend" && req.Action != "revoke") {
+	review := req.Action == "approve" || req.Action == "reject" || req.Action == "grant"
+	allowed := req.Action == "list" || req.Action == "extend" || req.Action == "revoke" || (review && req.Receipt != "")
+	if r.Header.Get("X-WebSSH-Manage") != "1" || !allowed {
 		writeJSON(w, 403, map[string]string{"error": "管理请求无效"})
 		return
 	}
@@ -115,35 +128,39 @@ func (reg *Registry) manageAI(w http.ResponseWriter, r *http.Request) {
 	}
 	list := make([]managedAI, 0)
 	found := false
-	var conflict string
+	status, problem := http.StatusConflict, ""
 	reg.mu.Lock()
-	for _, l := range reg.assists {
-		if !l.active() {
-			continue
-		}
-		key, ok := keys["webssh_ai_"+l.managerID]
-		if !ok || subtle.ConstantTimeCompare(l.managerDigest[:], key[:]) != 1 {
-			continue
-		}
-		if req.ID == l.managerID {
-			found = true
-			switch req.Action {
-			case "extend":
-				conflict = l.extend(req.ExpectedExpiry)
-			case "revoke":
-				reg.revokeAI(w, r, l)
+	for _, lease := range reg.assists {
+		for _, l := range lease.links {
+			if !l.active() {
 				continue
 			}
+			key, ok := keys["webssh_ai_"+l.managerID]
+			if !ok || subtle.ConstantTimeCompare(l.managerDigest[:], key[:]) != 1 {
+				continue
+			}
+			if req.ID == l.managerID {
+				found = true
+				switch {
+				case review:
+					status, problem = reg.reviewAI(l, req.Action, req.Receipt, req.PairCode)
+				case req.Action == "extend":
+					problem = l.extend(req.ExpectedExpiry)
+				case req.Action == "revoke":
+					reg.revokeAI(w, r, l)
+					continue
+				}
+			}
+			list = append(list, l.summary())
 		}
-		list = append(list, l.summary())
 	}
 	reg.mu.Unlock()
 	if req.Action != "list" && !found {
 		writeJSON(w, 410, map[string]string{"error": "链接已失效或不是此浏览器创建的"})
 		return
 	}
-	if conflict != "" {
-		writeJSON(w, 409, map[string]string{"error": conflict})
+	if problem != "" {
+		writeJSON(w, status, map[string]string{"error": problem})
 		return
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].Expires.Before(list[j].Expires) })

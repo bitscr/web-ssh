@@ -5,22 +5,29 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Web SSH</title>
 <link rel="stylesheet" href="/assets/vendor/xterm.css?v=1">
-<link rel="stylesheet" href="/assets/css/app.css?v=43">
+<link rel="stylesheet" href="/assets/css/app.css?v=47">
 </head>
 <body>
 <div id="app"></div>
 <dialog id="ai-manager" aria-labelledby="ai-manager-title">
   <header><h2 id="ai-manager-title">AI 授权管理</h2><button class="btn sm" id="ai-manager-close" autofocus>关闭</button></header>
-  <p>管理此浏览器创建的有效链接，无需重连终端。延长不改变权限；撤销会阻止后续访问，但不会停止已批准的命令。</p>
+  <p>无需重连终端即可审批配对和命令。若 AI 刚发起请求，点「刷新」查看。延长不改变权限，撤销不会停止已批准的命令。</p>
   <div class="ai-row"><span role="status" id="ai-manager-note"></span><button class="btn sm" id="ai-manager-refresh">刷新</button></div>
   <div id="ai-manager-list"></div>
-  <p>请勿清除本站 Cookie。页面重开后只能管理有效期和撤销，配对与逐条审批仍需保留原页面。</p>
+  <p>仅显示本浏览器创建的有效链接。请保留 Cookie，勿让他人或 AI 使用此浏览器。</p>
 </dialog>
 <dialog id="ai-dialog" aria-labelledby="ai-title">
   <header><h2 id="ai-title">AI 协作</h2><div class="ai-row"><button class="btn sm" id="ai-manage-all">管理全部授权</button><button class="btn sm" id="ai-hide" autofocus>收起</button></div></header>
   <p id="ai-target"></p>
   <p id="ai-ttyd-note" hidden>请确认 ttyd 可写且每次连接都启动独立的 sh/bash，不是共享 tmux、登录提示或控制台菜单。AI 以新终端的系统用户运行，不是 Basic 用户；每条命令会另开一个连接。</p>
-  <p>把提示词复制给可信的 AI，再在聊天中告诉它具体任务。</p>
+  <p>请给每个可信的 AI 单独生成一条链接。它们可以同时操作这台 VPS，请避免同时修改同一文件。</p>
+  <div class="field" id="ai-links" hidden>
+    <label for="ai-select" id="ai-links-label">切换链接</label>
+    <div class="ai-row">
+      <select id="ai-select" autocomplete="off"></select>
+      <button class="btn" id="ai-new">＋ 新增链接</button>
+    </div>
+  </div>
   <div id="ai-start">
     <div class="field">
       <label for="ai-access">授权方式</label>
@@ -30,6 +37,7 @@
         <option value="pair">会话授权 · 当前终端账号全部权限</option>
       </select>
       <p id="ai-access-hint"></p>
+      <div class="hint">关闭终端后，此浏览器仍可在首页「AI 授权管理」中审批请求，直到链接撤销或到期。</div>
     </div>
     <button class="btn primary" id="ai-create">生成链接 · 30 分钟</button>
   </div>
@@ -38,7 +46,7 @@
     <div class="field">
       <label for="ai-url" id="ai-expiry">协作链接</label>
       <div class="ai-row"><input id="ai-url" type="text" autocomplete="off" readonly><button class="btn" id="ai-copy">复制链接</button></div>
-      <div class="hint">关闭终端或网页不会撤销。可回首页「AI 授权管理」继续管理。</div>
+      <div class="hint">关闭终端或网页不会撤销。可回首页「AI 授权管理」审批、延长或撤销。</div>
     </div>
     <div class="field">
       <div class="ai-row">
@@ -49,7 +57,7 @@
     </div>
     <div class="ai-row"><button class="btn sm" id="ai-extend">延长 30 分钟</button><button class="btn sm danger" id="ai-revoke">撤销链接</button></div>
     <div class="ai-deadline" id="ai-extension-note" role="status"></div>
-    <section aria-live="polite">
+    <section id="ai-activity" aria-live="polite">
       <strong id="ai-status"></strong>
       <pre id="ai-command" hidden></pre>
       <pre id="ai-output" hidden></pre>
@@ -63,7 +71,6 @@
       </div>
       <div class="ai-row"><button class="btn" id="ai-reject">拒绝</button><button class="btn primary" id="ai-approve">执行并回传结果</button><button class="btn danger" id="ai-grant" hidden>授权本次 AI 会话</button></div>
     </div>
-    <details id="ai-history" hidden><summary>最近执行的命令（最多 10 条）</summary><pre id="ai-recent"></pre></details>
   </div>
   <p role="alert" id="ai-error" hidden></p>
 </dialog>
@@ -71,6 +78,6 @@
 <script src="/assets/vendor/xterm-addon-fit.js?v=1"></script>
 <script src="/assets/vendor/xterm-addon-search.js?v=1"></script>
 <script src="/assets/js/password-visibility.js?v=1"></script>
-<script src="/assets/js/app.js?v=50"></script>
+<script src="/assets/js/app.js?v=55"></script>
 </body>
 </html>

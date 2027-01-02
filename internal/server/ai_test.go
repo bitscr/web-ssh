@@ -84,7 +84,7 @@ type aiReply struct {
 	Job       *aiJob
 }
 
-func (a *aiHarness) post(path string, body any, want int) aiReply {
+func (a *aiHarness) post(path string, body any, want int, prefer ...string) aiReply {
 	a.t.Helper()
 	b, err := json.Marshal(body)
 	if err != nil {
@@ -92,8 +92,14 @@ func (a *aiHarness) post(path string, body any, want int) aiReply {
 	}
 	r := httptest.NewRequest("POST", path, bytes.NewReader(b))
 	r.Header.Set("Content-Type", "application/json")
+	if len(prefer) != 0 {
+		r.Header.Set("Prefer", prefer[0])
+	}
 	w := httptest.NewRecorder()
 	a.h.ServeHTTP(w, r)
+	if len(prefer) != 0 && w.Header().Get("Preference-Applied") != prefer[0] {
+		a.t.Fatal("missing wait preference acknowledgement")
+	}
 	if w.Code != want || w.Header().Get("Cache-Control") != "no-store" {
 		a.t.Fatalf("POST %s got %d, want %d: %.200s", path, w.Code, want, w.Body.String())
 	}
@@ -224,7 +230,7 @@ func TestAIOptInChecksAndExpiry(t *testing.T) {
 	}
 	for _, cmd := range []string{"uptime", "free -h", "df -h /"} {
 		a.reg.mu.Lock()
-		a.reg.assists[a.owner.Token].nextCheck = time.Time{}
+		a.reg.assists[a.owner.Token].links[a.owner.Slot].nextCheck = time.Time{}
 		a.reg.mu.Unlock()
 		job := a.post(a.path, map[string]string{"command": cmd}, 202)
 		if job.State != "running" {
@@ -236,7 +242,7 @@ func TestAIOptInChecksAndExpiry(t *testing.T) {
 		a.post(a.path, map[string]string{"command": cmd}, 429)
 	}
 	a.reg.mu.Lock()
-	a.reg.assists[a.owner.Token].expires = time.Now().Add(-time.Second)
+	a.reg.assists[a.owner.Token].links[a.owner.Slot].expires = time.Now().Add(-time.Second)
 	a.reg.mu.Unlock()
 	a.post(a.path, map[string]string{"command": "uptime"}, 410)
 	a.decide("status", "", 410)
@@ -300,7 +306,7 @@ func TestAIRevokeWhileRunningDoesNotFreeSlotEarly(t *testing.T) {
 func TestAIExpiryLeavesActiveTerminalAlone(t *testing.T) {
 	a := startAIHarness(t, false)
 	a.reg.mu.Lock()
-	a.reg.assists[a.owner.Token].expires = time.Now().Add(-time.Second)
+	a.reg.assists[a.owner.Token].links[a.owner.Slot].expires = time.Now().Add(-time.Second)
 	a.reg.mu.Unlock()
 	a.reg.reapAt(time.Now())
 	a.post(a.path, map[string]string{"command": "uptime"}, 410)
@@ -312,17 +318,158 @@ func TestAIExpiryLeavesActiveTerminalAlone(t *testing.T) {
 	}
 }
 
-func (a *aiHarness) enablePairing() {
+func (a *aiHarness) pairLink(slot int) *aiHarness {
 	a.t.Helper()
-	a.decide("revoke", "", 200)
-	a.owner.PairMode = true
-	a.owner.Link = ""
-	reply := a.decide("create", "", 200)
+	b := *a // Same terminal and test SSH server, independent invitation.
+	b.owner = aiDecision{Token: a.owner.Token, ReviewKey: a.owner.ReviewKey, Action: "create", Slot: slot, PairMode: true}
+	reply := b.decide("create", "", 200)
 	if !reply.PairMode || reply.Paired || reply.Checks {
 		a.t.Fatal("pairing must start unapproved")
 	}
-	a.owner.Link = reply.Link
-	a.path = "/ai/" + reply.Link
+	b.owner.Link = reply.Link
+	b.path = "/ai/" + reply.Link
+	return &b
+}
+
+func TestAITransportLossInvalidatesPairedLinks(t *testing.T) {
+	a := startAIHarness(t, false)
+	b := a.pairLink(1)
+	pair := b.post(b.path, map[string]string{"pair": "request"}, 202)
+	b.owner.PairCode = pair.PairCode
+	b.decide("grant", pair.Receipt, 200)
+	s, _ := a.reg.Get(a.owner.Token)
+	a.disconnect()
+	if got := b.post(b.path, map[string]string{"receipt": pair.Receipt}, 200); got.State != "paired" {
+		t.Fatal("losing only the browser must not invalidate the pairing")
+	}
+	// Lose the SSH transport itself, without asking the registry to revoke it.
+	_ = s.Client.Close()
+	a.waitFor("dead SSH transport to release its slot", func() bool { return len(a.reg.slots) == 0 })
+	b.post(b.path, map[string]string{"receipt": pair.Receipt}, 410)
+	b.post(b.path, map[string]string{"command": "pwd", "clientKey": pair.ClientKey}, 410)
+	a.post(a.path, map[string]string{"command": "uptime"}, 410)
+	b.decide("status", "", 410)
+}
+
+func TestAIPairedLinksRunConcurrently(t *testing.T) {
+	a := startAIHarness(t, false)
+	a.decide("revoke", "", 200)
+	a = a.pairLink(0)
+	b := a.pairLink(1)
+	if a.path == b.path || b.decide("create", "", 200).Link != b.owner.Link {
+		t.Fatal("expected distinct links and idempotent creation per slot")
+	}
+	pair := map[string]string{"pair": "request"}
+	first, second := a.post(a.path, pair, 202), b.post(b.path, pair, 202)
+	a.owner.PairCode = second.PairCode
+	a.decide("grant", first.Receipt, 409)
+	a.decide("grant", second.Receipt, 409)
+	a.owner.PairCode, b.owner.PairCode = first.PairCode, second.PairCode
+	a.decide("grant", first.Receipt, 200)
+	b.post(b.path, map[string]string{"command": "pwd", "clientKey": second.ClientKey}, 403)
+	b.decide("grant", second.Receipt, 200)
+	a.disconnect()
+	b.post(b.path, map[string]string{"command": "pwd", "clientKey": first.ClientKey}, 403)
+
+	// Hold the first SSH exec channel open until the other has returned output.
+	slow := a.post(a.path, map[string]string{"command": "wait-for-network", "clientKey": first.ClientKey}, 202)
+	a.waitFor("first command to start", func() bool { return len(a.ran) == 1 })
+	// A receipt waiting for the slow channel must not block a different link,
+	// and revocation must wake it without disclosing the in-flight result.
+	r := httptest.NewRequest("POST", a.path, strings.NewReader(`{"receipt":"`+slow.Receipt+`"}`))
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Prefer", "wait=5")
+	waiting := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		a.h.ServeHTTP(w, r)
+		waiting <- w
+	}()
+	a.waitFor("receipt subscription", func() bool {
+		a.reg.mu.RLock()
+		defer a.reg.mu.RUnlock()
+		return a.reg.assists[a.owner.Token].links[0].changed != nil
+	})
+	a.post(a.path, map[string]string{"command": "pwd", "clientKey": first.ClientKey}, 409)
+	fast := b.post(b.path, map[string]string{"command": "pwd", "clientKey": second.ClientKey}, 200, "wait=5")
+	if fast.State != "done" || fast.Result == nil || !strings.Contains(fast.Result.Output, "test stdout: pwd") || len(a.ran) != 2 {
+		t.Fatal("second link did not complete independently")
+	}
+	a.post(a.path, map[string]string{"receipt": fast.Receipt}, 404)
+	b.post(b.path, map[string]string{"receipt": slow.Receipt}, 404)
+	if got := a.post(a.path, map[string]string{"receipt": slow.Receipt}, 200); got.State != "running" {
+		t.Fatal("the other result replaced the running operation")
+	}
+	a.decide("revoke", "", 200)
+	select {
+	case w := <-waiting:
+		if w.Code != 410 || strings.Contains(w.Body.String(), "wait-for-network") {
+			t.Fatal("revoked waiter received job data")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("revocation did not wake the waiter")
+	}
+	a.post(a.path, map[string]string{"receipt": slow.Receipt}, 410)
+	a.resume <- struct{}{}
+	a.waitFor("only the revoked link to finish", func() bool {
+		a.reg.mu.RLock()
+		defer a.reg.mu.RUnlock()
+		lease := a.reg.assists[a.owner.Token]
+		return lease != nil && len(lease.links) == 1
+	})
+	b.result(fast.Receipt)
+	b.decide("revoke", "", 200)
+	a.waitFor("last link to release the transport", func() bool { return len(a.reg.slots) == 0 })
+}
+
+func TestAIWaitReturnsReceiptForSlowCommand(t *testing.T) {
+	a := startAIHarness(t, false).pairLink(1)
+	pair := a.post(a.path, map[string]string{"pair": "request"}, 202, "wait=5")
+	a.owner.PairCode = pair.PairCode
+	a.decide("grant", pair.Receipt, 200)
+	job := a.post(a.path, map[string]string{"command": "wait-for-network", "clientKey": pair.ClientKey}, 202, "wait=1")
+	if job.State != "running" || job.Receipt == "" || job.Result != nil {
+		t.Fatal("expected a running receipt at the wait deadline")
+	}
+	a.resume <- struct{}{}
+	got := a.post(a.path, map[string]string{"receipt": job.Receipt}, 200, "wait=5")
+	if got.State != "done" || got.Receipt != job.Receipt || got.Result == nil || got.Result.ExitCode != 7 || len(a.ran) != 1 {
+		t.Fatal("receipt did not retrieve the original execution exactly once")
+	}
+}
+
+func TestAILinkSlotsAndIndependentExpiry(t *testing.T) {
+	a := startAIHarness(t, false)
+	b := a.pairLink(1)
+	for _, slot := range []int{-1, maxAILinks} {
+		req := a.owner
+		req.Slot = slot
+		a.post("/api/ai", req, 400)
+	}
+	wrong := a.owner
+	wrong.Action, wrong.Slot = "revoke", b.owner.Slot
+	a.post("/api/ai", wrong, 410)
+	ca, cb := a.managerCookie(), b.managerCookie()
+	a.disconnect()
+	extra := b.owner
+	extra.Slot, extra.Link = 2, ""
+	b.post("/api/ai", extra, 409) // A detached terminal cannot add invitations.
+	list := map[string]any{"action": "list"}
+	first, second := a.manage(ca, list, 200), b.manage(cb, list, 200)
+	if len(first) != 1 || len(second) != 1 || first[0].ID == second[0].ID {
+		t.Fatal("manager cookies did not isolate the two links")
+	}
+	extend := map[string]any{"action": "extend", "id": second[0].ID, "expectedExpiry": second[0].Expires}
+	a.manage(ca, extend, 410)
+	b.manage(cb, extend, 200)
+	a.reg.reapAt(first[0].Expires.Add(time.Second))
+	a.post(a.path, map[string]string{"command": "pwd"}, 410)
+	pair := b.post(b.path, map[string]string{"pair": "request"}, 202)
+	b.manage(cb, map[string]any{"action": "grant", "id": second[0].ID, "receipt": pair.Receipt, "pairCode": pair.PairCode}, 200)
+	job := b.post(b.path, map[string]string{"command": "pwd", "clientKey": pair.ClientKey}, 202)
+	b.result(job.Receipt)
+	b.manage(cb, map[string]any{"action": "revoke", "id": second[0].ID}, 200)
+	a.waitFor("detached transport cleanup", func() bool { return len(a.reg.slots) == 0 })
 }
 
 func TestAIPairedAccountRequiresOwnerAndSeparateClientKey(t *testing.T) {
@@ -331,10 +478,11 @@ func TestAIPairedAccountRequiresOwnerAndSeparateClientKey(t *testing.T) {
 	a.post(a.path, pair, 403)
 	ordinary := a.post(a.path, map[string]string{"command": "pwd"}, 202)
 	a.decide("grant", ordinary.Receipt, 400)
-	a.enablePairing()
+	a.decide("revoke", "", 200)
+	a = a.pairLink(0)
 	w := httptest.NewRecorder()
 	a.h.ServeHTTP(w, httptest.NewRequest("GET", a.path, nil))
-	if w.Code != 200 || !strings.Contains(w.Body.String(), `id="pair"`) || !strings.Contains(w.Body.String(), "clientKey") || strings.Contains(w.Body.String(), "All commands need individual") {
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `id="pair"`) || !strings.Contains(w.Body.String(), "clientKey") || !strings.Contains(w.Body.String(), "Prefer: wait=5") || strings.Contains(w.Body.String(), "All commands need individual") {
 		t.Fatalf("pair instructions missing: %s", w.Body.String())
 	}
 	job := a.post(a.path, pair, 202)
@@ -380,22 +528,18 @@ func TestAIPairedAccountRequiresOwnerAndSeparateClientKey(t *testing.T) {
 		a.post(a.path, map[string]string{"command": "pwd", "clientKey": wrongKey}, 403)
 	}
 	for _, name := range []string{"pwd", "id -u"} {
-		a.reg.mu.Lock()
-		a.reg.assists[a.owner.Token].nextCheck = time.Time{}
-		a.reg.mu.Unlock()
 		cmd["command"] = name
-		started := a.post(a.path, cmd, 202)
-		if started.State != "running" {
-			t.Fatal("paired client still requires per-command approval")
+		got := a.post(a.path, cmd, 200, "wait=5")
+		if got.State != "done" || got.Result == nil || !strings.Contains(got.Result.Output, name) {
+			t.Fatal("paired commands should complete back to back without a polling request")
 		}
-		if !strings.Contains(a.result(started.Receipt).Result.Output, name) {
-			t.Fatal("unexpected result")
-		}
-		a.post(a.path, cmd, 429)
 	}
 	status = a.decide("status", "", 200)
-	if len(a.ran) != 2 || strings.Join(status.Recent, ",") != "pwd,id -u" || !status.Paired {
-		t.Fatal("missing owner history")
+	if len(a.ran) != 2 || !status.Paired {
+		t.Fatal("paired client did not retain its authorization")
+	}
+	if status.Recent != nil || status.Job != nil {
+		t.Fatal("owner status should not mirror paired commands or results")
 	}
 	a.decide("revoke", "", 200)
 	a.post(a.path, cmd, 410)
@@ -404,7 +548,8 @@ func TestAIPairedAccountRequiresOwnerAndSeparateClientKey(t *testing.T) {
 
 func TestAIRejectPairAndNoKeyReuse(t *testing.T) {
 	a := startAIHarness(t, false)
-	a.enablePairing()
+	a.decide("revoke", "", 200)
+	a = a.pairLink(0)
 	pair := map[string]string{"pair": "request"}
 	old := a.post(a.path, pair, 202)
 	a.decide("reject", old.Receipt, 200)
@@ -420,7 +565,7 @@ func TestAIRejectPairAndNoKeyReuse(t *testing.T) {
 	a.decide("grant", current.Receipt, 200)
 	a.post(a.path, map[string]string{"command": "pwd", "clientKey": old.ClientKey}, 403)
 	a.reg.mu.Lock()
-	a.reg.assists[a.owner.Token].expires = time.Now().Add(-time.Second)
+	a.reg.assists[a.owner.Token].links[a.owner.Slot].expires = time.Now().Add(-time.Second)
 	a.reg.mu.Unlock()
 	a.post(a.path, map[string]string{"command": "pwd", "clientKey": current.ClientKey}, 410)
 	if len(a.ran) != 0 {
@@ -428,14 +573,9 @@ func TestAIRejectPairAndNoKeyReuse(t *testing.T) {
 	}
 }
 
-func TestAIManagerSurvivesBrowserRestartAndIdle(t *testing.T) {
-	a := startAIHarness(t, false)
-	// Read only the Set-Cookie into a fresh browser, without the terminal's
-	// token or private approval key. Repeating create must not renew.
-	original := a.decide("status", "", 200)
-	if left := time.Until(original.Expires); left < 29*time.Minute || left > 30*time.Minute {
-		t.Fatalf("unexpected initial lease: %v", left)
-	}
+func (a *aiHarness) managerCookie() *http.Cookie {
+	t := a.t
+	t.Helper()
 	body, _ := json.Marshal(a.owner)
 	req := httptest.NewRequest("POST", "https://gateway.test/api/ai", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
@@ -449,12 +589,55 @@ func TestAIManagerSurvivesBrowserRestartAndIdle(t *testing.T) {
 	if !cookie.HttpOnly || !cookie.Secure || cookie.SameSite != http.SameSiteStrictMode || cookie.Path != "/api/ai/manage" || cookie.MaxAge <= 0 || cookie.Value == a.owner.ReviewKey {
 		t.Fatal("unsafe management cookie")
 	}
+	return cookie
+}
+
+func (a *aiHarness) manage(c *http.Cookie, body map[string]any, want int) []managedAI {
+	t := a.t
+	t.Helper()
+	data, _ := json.Marshal(body)
+	r := httptest.NewRequest("POST", "https://gateway.test/api/ai/manage", bytes.NewReader(data))
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("X-WebSSH-Manage", "1")
+	r.Header.Set("Origin", "https://gateway.test")
+	if c != nil {
+		r.AddCookie(c)
+	}
+	w := httptest.NewRecorder()
+	a.h.ServeHTTP(w, r)
+	if w.Code != want || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("manage %s got %d want %d: %s", body["action"], w.Code, want, w.Body.String())
+	}
+	for _, secret := range []string{a.owner.Token, a.owner.ReviewKey, a.owner.Link, `"pairCode"`, `"clientKey"`, `"result"`, `"recent"`} {
+		if strings.Contains(w.Body.String(), secret) {
+			t.Fatal("manager exposed capabilities or execution data")
+		}
+	}
+	if c != nil && strings.Contains(w.Body.String(), c.Value) {
+		t.Fatal("manager exposed cookie")
+	}
+	var res struct{ Links []managedAI }
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	return res.Links
+}
+
+func TestAIManagerSurvivesBrowserRestartAndIdle(t *testing.T) {
+	a := startAIHarness(t, false)
+	// Read only the Set-Cookie into a fresh browser, without the terminal's
+	// token or private approval key. Repeating create must not renew.
+	original := a.decide("status", "", 200)
+	if left := time.Until(original.Expires); left < 29*time.Minute || left > 30*time.Minute {
+		t.Fatalf("unexpected initial lease: %v", left)
+	}
+	cookie := a.managerCookie()
 	a.disconnect()
 	a.reg.mu.Lock()
 	s := a.reg.m[a.owner.Token]
 	s.IdleTimeout = time.Nanosecond
 	s.MaxLifetime = 3 * time.Hour
-	a.reg.assists[a.owner.Token].limit = s.AliveStart().Add(3 * time.Hour)
+	a.reg.assists[a.owner.Token].links[a.owner.Slot].limit = s.AliveStart().Add(3 * time.Hour)
 	a.reg.mu.Unlock()
 	a.reg.reapAt(time.Now().Add(15 * time.Minute))
 	if len(a.reg.slots) != 1 {
@@ -462,29 +645,7 @@ func TestAIManagerSurvivesBrowserRestartAndIdle(t *testing.T) {
 	}
 	manage := func(c *http.Cookie, action, id string, expires time.Time, want int) []managedAI {
 		t.Helper()
-		data, _ := json.Marshal(map[string]any{"action": action, "id": id, "expectedExpiry": expires})
-		r := httptest.NewRequest("POST", "https://gateway.test/api/ai/manage", bytes.NewReader(data))
-		r.Header.Set("Content-Type", "application/json")
-		r.Header.Set("X-WebSSH-Manage", "1")
-		r.Header.Set("Origin", "https://gateway.test")
-		if c != nil {
-			r.AddCookie(c)
-		}
-		w := httptest.NewRecorder()
-		a.h.ServeHTTP(w, r)
-		if w.Code != want {
-			t.Fatalf("manage %s got %d want %d: %s", action, w.Code, want, w.Body.String())
-		}
-		for _, secret := range []string{a.owner.Token, a.owner.ReviewKey, a.owner.Link, cookie.Value} {
-			if strings.Contains(w.Body.String(), secret) {
-				t.Fatal("manager exposed terminal or guest capabilities")
-			}
-		}
-		var res struct{ Links []managedAI }
-		if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
-			t.Fatal(err)
-		}
-		return res.Links
+		return a.manage(c, map[string]any{"action": action, "id": id, "expectedExpiry": expires}, want)
 	}
 	zero := time.Time{}
 	if len(manage(nil, "list", "", zero, 200)) != 0 {
@@ -525,4 +686,78 @@ func TestAIManagerSurvivesBrowserRestartAndIdle(t *testing.T) {
 	a.post(a.path, map[string]string{"command": "uptime"}, 410)
 	manage(cookie, "extend", id, rows[0].Expires, 410)
 	a.waitFor("managed lease release", func() bool { return len(a.reg.slots) == 0 })
+}
+
+func TestAIManagerPairingAfterPageClose(t *testing.T) {
+	a := startAIHarness(t, false)
+	a.decide("revoke", "", 200)
+	a = a.pairLink(0)
+	cookie := a.managerCookie()
+	list := map[string]any{"action": "list"}
+	if a.manage(cookie, list, 200)[0].Pending != nil {
+		t.Fatal("no application yet")
+	}
+	pair := a.post(a.path, map[string]string{"pair": "request"}, 202)
+	a.disconnect()
+	row := a.manage(cookie, list, 200)[0]
+	if row.Pending == nil || !row.Pending.Pairing || row.Pending.Receipt != pair.Receipt {
+		t.Fatal("pending pairing not recovered")
+	}
+	decision := map[string]any{"action": "grant", "id": row.ID, "receipt": pair.Receipt, "pairCode": pair.PairCode}
+	a.post("/api/ai/manage", decision, 403) // missing management header
+	a.manage(nil, decision, 410)
+	decision["action"] = "approve"
+	a.manage(cookie, decision, 400)
+	decision["action"], decision["pairCode"] = "grant", "INVALID!"
+	a.manage(cookie, decision, 409)
+	decision["action"] = "reject"
+	a.manage(cookie, decision, 200)
+	if a.post(a.path, map[string]string{"receipt": pair.Receipt}, 200).State != "rejected" {
+		t.Fatal("guest did not see manager rejection")
+	}
+	next := a.post(a.path, map[string]string{"pair": "request"}, 202)
+	decision["action"], decision["pairCode"] = "grant", next.PairCode
+	a.manage(cookie, decision, 409) // previous receipt cannot authorize a new applicant
+	decision["receipt"] = next.Receipt
+	granted := a.manage(cookie, decision, 200)[0]
+	if granted.Pending != nil || !strings.Contains(granted.Mode, "已授权") || !a.decide("status", "", 200).Paired {
+		t.Fatal("terminal and manager pairing state disagree")
+	}
+	a.manage(cookie, decision, 409)
+	a.post(a.path, map[string]string{"command": "pwd", "clientKey": pair.ClientKey}, 403)
+	cmd := a.post(a.path, map[string]string{"command": "pwd", "clientKey": next.ClientKey}, 202)
+	a.result(cmd.Receipt)
+	a.manage(cookie, list, 200)
+}
+
+func TestAIManagerOnlyReviewsPendingCommand(t *testing.T) {
+	a := startAIHarness(t, true)
+	cookie := a.managerCookie()
+	a.disconnect()
+	first := a.post(a.path, map[string]string{"command": "pwd"}, 202)
+	list := map[string]any{"action": "list"}
+	row := a.manage(cookie, list, 200)[0]
+	if row.Pending == nil || row.Pending.Pairing || row.Pending.Command != "pwd" || row.Pending.Receipt != first.Receipt {
+		t.Fatal("manager did not show the exact proposal")
+	}
+	decision := map[string]any{"action": "grant", "id": row.ID, "receipt": first.Receipt}
+	a.manage(cookie, decision, 400)
+	decision["action"] = "reject"
+	a.manage(cookie, decision, 200)
+	if a.decide("status", "", 200).Job.State != "rejected" {
+		t.Fatal("terminal did not see manager rejection")
+	}
+	next := a.post(a.path, map[string]string{"command": "id -u"}, 202)
+	decision["action"] = "approve"
+	a.manage(cookie, decision, 409)
+	decision["receipt"], decision["command"] = next.Receipt, "replacement"
+	a.manage(nil, decision, 410)
+	if a.manage(cookie, decision, 200)[0].Pending != nil {
+		t.Fatal("approved command still pending")
+	}
+	a.decide("approve", next.Receipt, 409)
+	a.result(next.Receipt)
+	if len(a.ran) != 1 || <-a.ran != "id -u" || a.manage(cookie, list, 200)[0].Pending != nil {
+		t.Fatal("expected only the approved command to run once and leave the review list")
+	}
 }

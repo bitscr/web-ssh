@@ -172,8 +172,9 @@
   var app = el('app');
   window.addEventListener('resize', refitActiveTerminal);
   window.addEventListener('online', function () {
-    state.tabs.forEach(function (tab) { if (tab.ai && tab.ai.link) aiAction(tab, 'status'); });
-    if (el('ai-manager') && el('ai-manager').open) el('ai-manager-refresh').click();
+    state.tabs.forEach(function (tab) {
+      (tab.aiLinks || []).forEach(function (a) { if (a.link && !a.paired) aiAction(tab, 'status', a); });
+    });
   });
   document.addEventListener('keydown', function (e) {
     if (state.view === 'home' && e.key === '/' && !e.target.closest('input, textarea, select, dialog, .screen')) {
@@ -203,7 +204,7 @@
           '<h1>连接你的服务器</h1>' +
           '<p>通过 SSH 或 ttyd 连接终端，用 SFTP 管理文件。</p>' +
           '<div class="connection-actions">' +
-            '<button class="btn primary" id="btn-new">' + uiIcon('plus') + ' 新建连接</button>' +
+            '<button class="btn primary" id="btn-ssh">' + uiIcon('terminal') + ' 连接 SSH</button>' +
             '<button class="btn" id="btn-ttyd">' + uiIcon('globe') + ' 连接 ttyd</button>' +
           '</div>' +
         '</header>' +
@@ -218,16 +219,20 @@
         '</div>' +
       '</main>';
 
-    el('btn-new').addEventListener('click', function () { openEditor(); });
     el('nav-ai').addEventListener('click', openAIManager);
     el('btn-import').addEventListener('click', importLocalData);
     el('btn-export').addEventListener('click', exportLocalData);
-    el('btn-ttyd').addEventListener('click', function () {
-      el('h-protocol-ttyd').click();
+    function focusQuickConnect() {
       el('quick-connect').scrollIntoView({ block: 'start' });
-      el('h-ttyd-url').focus();
+      el(el('h-protocol-ttyd').checked ? 'h-ttyd-url' : 'h-host').focus();
+    }
+    ['ssh', 'ttyd'].forEach(function (protocol) {
+      el('btn-' + protocol).addEventListener('click', function () {
+        el('h-protocol-' + protocol).click();
+        focusQuickConnect();
+      });
     });
-    el('nav-quick').addEventListener('click', function () { el(el('h-protocol-ttyd').checked ? 'h-ttyd-url' : 'h-host').focus(); });
+    el('nav-quick').addEventListener('click', focusQuickConnect);
     el('conn-search').addEventListener('input', function () {
       el('conn-list').innerHTML = connListHtml(this.value);
       bindConnList();
@@ -304,7 +309,7 @@
       '<div id="h-keywrap" class="field" style="display:none"><label for="h-key">SSH 私钥</label><input type="file" id="h-keyfile" aria-label="选择私钥文件" accept=".pem,.key,.ppk,.id_rsa,.id_ed25519"><textarea id="h-key" rows="5" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea><div class="field key-passphrase"><label for="h-passphrase">私钥口令 <span class="optional">可选</span></label><input type="password" id="h-passphrase" autocomplete="new-password"></div></div>' +
       '<div class="connection-settings"><label class="checkline"><input type="checkbox" id="h-savepass" checked> 在本浏览器保存凭据</label>' +
       '<details class="connection-options"><summary>连接选项</summary><div class="field"><label for="h-cmd">连接后执行的命令</label><input type="text" id="h-cmd" placeholder="cd /var/www && ls" autocomplete="off"></div></details>' +
-      '</div></div><button class="btn primary" id="h-connect"><span id="h-connect-label">连接服务器</span>' + uiIcon('arrow') + '</button>' +
+      '</div></div><button class="btn primary" id="h-connect"><span id="h-connect-label">连接 SSH</span>' + uiIcon('arrow') + '</button>' +
       '<div class="form-security">' + uiIcon('shield') + '<span id="h-security"></span></div></div>';
   }
 
@@ -315,7 +320,7 @@
       el(prefix + '-ttyd-fields').hidden = !web;
       el(prefix === 'h' ? 'home-err' : 'editor-err').style.display = 'none';
       if (prefix === 'h') {
-        el('h-connect-label').textContent = web ? '连接 ttyd' : '连接服务器';
+        el('h-connect-label').textContent = web ? '连接 ttyd' : '连接 SSH';
         el('h-security').textContent = web ? '由网关连接 ttyd · 请核对目标网址' : 'SSH 加密传输 · 仅在勾选时保存密码或私钥';
       }
     }
@@ -1374,7 +1379,7 @@
       var cls = 'wb-tab' + (t.id === state.activeTabId ? ' active' : '') + (t.status === 'closed' || t.status === 'error' ? ' err' : '');
       return '<div class="' + cls + '" data-id="' + esc(t.id) + '" draggable="true" title="双击重命名,可拖拽排序">' +
         '<span class="wb-tab-dot"></span>' +
-        (aiPending(t) ? '<span class="ai-pending">AI 待审</span>' : '') +
+        (t.aiLinks && t.aiLinks.some(aiPending) ? '<span class="ai-pending">AI 待审</span>' : '') +
         '<span class="wb-tab-name">' + esc(t.name) + '</span>' +
         '<button class="wb-tab-close" data-id="' + esc(t.id) + '" title="关闭">✕</button>' +
         '</div>';
@@ -1538,24 +1543,23 @@
     };
   }
 
-  // ---------- AI 协作：仅原终端持有审批凭据，链接和回执不写入存储 ----------
+  // ---------- AI 协作：原终端与同浏览器的授权管理均可审批，链接和回执不写入存储 ----------
   function aiReady(tab) {
     var web = tab && tab.spec.authType === 'ttyd' && tab.sess && tab.sess.token && tab.sess.transport === 'ttyd' &&
       tab.sess.host === tab.spec.host && tab.sess.user === tab.spec.user;
     return (web || terminalVerified(tab)) && tab.sess.reviewKey && tab.status === 'open' && tab.ws && tab.ws.readyState === WebSocket.OPEN;
   }
 
-  function aiPending(tab) {
-    return !!(tab && tab.ai && tab.ai.job && tab.ai.job.state === 'pending');
+  function aiPending(a) {
+    return !!(a.job && a.job.state === 'pending');
   }
 
   function stopAI(tab) {
-    var a = tab.ai;
-    if (!a) return;
-    clearTimeout(a.timer);
+    if (!tab.aiLinks) return;
+    tab.aiLinks.forEach(function (a) { clearTimeout(a.timer); a.seq++; });
     // Only an explicit revocation ends the server lease. Closing a terminal
     // leaves expiry management available from the home page.
-    tab.ai = null;
+    tab.ai = tab.aiLinks = null;
     if (tab === activeTab()) {
       var dialog = el('ai-dialog');
       if (dialog.open) dialog.close();
@@ -1569,19 +1573,23 @@
     el('ai-copy-prompt').textContent = '复制提示词';
   }
 
+  function clearAIReview() {
+    el('ai-pair-code').value = '';
+    el('ai-command').textContent = el('ai-output').textContent = el('ai-status').textContent = '';
+    el('ai-approve').onclick = el('ai-reject').onclick = el('ai-grant').onclick = null;
+  }
+
   function clearAIView() {
     clearAIShare();
-    el('ai-pair-code').value = '';
-    el('ai-recent').textContent = '';
-    el('ai-history').open = false;
-    el('ai-command').textContent = el('ai-output').textContent = el('ai-target').textContent = '';
-    el('ai-approve').onclick = el('ai-reject').onclick = el('ai-grant').onclick = null;
+    clearAIReview();
+    el('ai-target').textContent = '';
+    el('ai-select').innerHTML = '';
+    el('ai-select').onchange = el('ai-new').onclick = null;
     el('ai-create').onclick = el('ai-revoke').onclick = el('ai-extend').onclick = null;
   }
 
-  function aiTimeLeft(expires, offset) {
-    var seconds = Math.max(0, Math.ceil((Date.parse(expires) - Date.now() - (offset || 0)) / 1000));
-    return '剩余 ' + Math.floor(seconds / 60) + ' 分 ' + (seconds % 60) + ' 秒 · ' + new Date(expires).toLocaleString() + ' 到期';
+  function aiDeadline(expires) {
+    return new Date(expires).toLocaleString() + ' 到期';
   }
 
   function aiExtensionLabel(item) {
@@ -1590,58 +1598,111 @@
   }
 
   function confirmAIExtension(item) {
-    return item.nextExpiry && item.nextExpiry !== item.expires && confirm('确认将 ' + item.target + ' 的现有授权延长至 ' +
+    var id = item.managerID || item.id;
+    return item.nextExpiry && item.nextExpiry !== item.expires && confirm('确认将 ' + item.target + ' 的' + (id ? '链接 ' + id.slice(-6) : '现有授权') + ' 延长至 ' +
       new Date(item.nextExpiry).toLocaleString() + '？\n原链接和权限保持不变，最长不超过原 SSH 会话期限。');
+  }
+
+  function confirmAIGrant(target, code, id) {
+    code = code.trim().toUpperCase();
+    if (!/^[A-F0-9]{8}$/.test(code)) { alert('请输入 AI 返回的 8 位配对码'); return; }
+    if (id) target += '（链接 ' + id.slice(-6) + '）';
+    if (confirm('授权此 AI 以 ' + target + ' 的全部权限执行命令？\n\n无需再次审批。它可以读取密钥、删除数据或修改系统。撤销和到期不能撤回已执行的操作。')) return code;
   }
 
   function openAIManager() {
     var dialog = el('ai-manager'), list = el('ai-manager-list'), note = el('ai-manager-note');
-    var refresh = el('ai-manager-refresh'), busy = false, timer, closed = false;
+    var refresh = el('ai-manager-refresh'), busy = false, closed = false;
+    var rendered = '', pairFields = new Map(), seq = 0;
     el('ai-manager-close').onclick = function () { dialog.close(); };
     dialog.onclose = function () {
-      closed = true; clearTimeout(timer); list.innerHTML = ''; note.textContent = ''; refresh.onclick = null;
+      closed = true; pairFields.clear();
+      rendered = list.innerHTML = ''; note.textContent = ''; refresh.onclick = null;
     };
     refresh.onclick = function () { update('list'); };
     dialog.showModal();
     update('list');
 
-    async function update(action, item) {
+    async function update(action, item, receipt, code) {
       if (busy || closed) return;
       if (action === 'extend' && !confirmAIExtension(item)) return;
-      if (action === 'revoke' && !confirm('撤销 ' + item.target + ' 的此条授权？\n链接将立即失效，已批准的操作不会停止。')) return;
-      clearTimeout(timer); busy = refresh.disabled = true;
-      if (!list.innerHTML || action !== 'list') note.textContent = '正在同步…';
+      if (action === 'revoke' && !confirm('撤销 ' + item.target + ' 的链接 ' + item.id.slice(-6) + '？\n链接将立即失效，已批准的操作不会停止。')) return;
+      var request = ++seq;
+      busy = action !== 'list'; refresh.disabled = true;
+      note.textContent = '正在同步…';
       try {
         var r = await fetch('/api/ai/manage', {
           method: 'POST', credentials: 'same-origin', redirect: 'error',
           headers: { 'Content-Type': 'application/json', 'X-WebSSH-Manage': '1' },
           signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined,
-          body: JSON.stringify({ action: action, id: item && item.id, expectedExpiry: action === 'extend' ? item.expires : undefined })
+          body: JSON.stringify({ action: action, id: item && item.id, receipt: receipt, pairCode: code,
+            expectedExpiry: action === 'extend' ? item.expires : undefined })
         }).then(parseApiResponse);
-        if (closed) return;
-        if (!r.ok || !Array.isArray(r.j.links)) throw new Error(r.j.error || '暂时无法查看授权');
-        var offset = Date.parse(r.j.serverTime) - Date.now() || 0;
-        note.textContent = (action === 'extend' ? '已延长。' : action === 'revoke' ? '链接已撤销。' : '') +
-          (r.j.links.length ? r.j.links.length + ' 个有效链接' : '此浏览器没有可管理的有效链接。');
-        list.innerHTML = r.j.links.map(function (row, i) {
+        if (closed || request !== seq) return;
+        if (!r.ok) { note.textContent = r.j.error || '暂时无法查看授权'; return; }
+        var links = r.j.links;
+        if (!Array.isArray(links)) throw new Error('暂时无法查看授权');
+        if (item) {
+          state.tabs.forEach(function (tab) {
+            var a = (tab.aiLinks || []).find(function (link) { return link.managerID === item.id; });
+            if (a) aiAction(tab, 'status', a);
+          });
+        }
+        var messages = { extend: '已延长。', revoke: '链接已撤销。', grant: '会话已授权。', approve: '已批准执行。', reject: '已拒绝。' };
+        var pending = links.filter(function (row) { return row.pending; }).length;
+        note.textContent = (messages[action] || '') + (links.length ? links.length + ' 个有效链接' : '此浏览器没有可管理的有效链接。') +
+          (pending ? ' · ' + pending + ' 项待审批' : '');
+        // 刷新后内容未变时，保留正在输入的配对码和选中的命令。
+        var snapshot = JSON.stringify(links);
+        if (snapshot === rendered) return;
+        rendered = snapshot;
+        var previous = pairFields, focused = document.activeElement;
+        pairFields = new Map();
+        list.innerHTML = links.map(function (row, i) {
+          var job = row.pending, review = '';
+          if (job) {
+            review = '<section class="ai-manager-review">' + (job.pairing
+              ? '<div class="field"><label for="ai-code-' + i + '">AI 返回的配对码</label>' +
+                '<input id="ai-code-' + i + '" type="text" maxlength="8" autocomplete="off" spellcheck="false" placeholder="8 位字母和数字"></div>' +
+                '<p>只输入可信 AI 返回的配对码。授权后，它可用上述账号执行任意命令，无需逐条审批。</p>'
+              : '<b>命令待审批</b><pre>' + esc(job.command) + '</pre><p>请核对完整命令。批准后将以上述账号执行，并把结果回传给提交者。</p>') +
+              '<div class="ai-row"><button class="btn" id="ai-reject-' + i + '">拒绝</button>' + (job.pairing
+                ? '<button class="btn danger" id="ai-grant-' + i + '">授权本次 AI 会话</button>'
+                : '<button class="btn primary" id="ai-approve-' + i + '">执行并回传结果</button>') + '</div></section>';
+          }
           return '<article><strong>' + esc(row.target) + '</strong>' +
             '<div class="ai-deadline">' + esc(row.mode) + ' · 编号 ' + esc(row.id.slice(-6)) + '</div>' +
-            '<div class="ai-deadline">' + esc(aiTimeLeft(row.expires, offset)) + '</div>' +
+            '<div class="ai-deadline">' + esc(aiDeadline(row.expires)) + '</div>' + review +
             '<div class="ai-row"><button class="btn sm" id="ai-add-' + i + '"' +
             (row.expires === row.nextExpiry ? ' disabled' : '') + '>' + aiExtensionLabel(row) + '</button>' +
             '<button class="btn sm danger" id="ai-end-' + i + '">撤销链接</button></div></article>';
         }).join('');
-        r.j.links.forEach(function (row, i) {
+        links.forEach(function (row, i) {
           el('ai-add-' + i).onclick = function () { update('extend', row); };
           el('ai-end-' + i).onclick = function () { update('revoke', row); };
+          var job = row.pending;
+          if (!job) return;
+          el('ai-reject-' + i).onclick = function () { update('reject', row, job.receipt); };
+          if (job.pairing) {
+            // 其他链接变更可能导致重排，只恢复同一配对申请的输入。
+            var input = el('ai-code-' + i), old = previous.get(job.receipt);
+            if (old) {
+              input.value = old.value;
+              if (old === focused) input.focus();
+            }
+            pairFields.set(job.receipt, input);
+            el('ai-grant-' + i).onclick = function () {
+              var code = confirmAIGrant(row.target, input.value, row.id);
+              if (code) update('grant', row, job.receipt, code);
+            };
+          } else {
+            el('ai-approve-' + i).onclick = function () { update('approve', row, job.receipt); };
+          }
         });
       } catch (err) {
-        if (!closed) note.textContent = '尚未确认，请联网后刷新核对：' + err.message;
+        if (!closed && request === seq) note.textContent = '尚未确认，请联网后刷新核对：' + err.message;
       } finally {
-        if (!closed) {
-          busy = refresh.disabled = false;
-          timer = setTimeout(function () { update('list'); }, 10000);
-        }
+        if (!closed && request === seq) busy = refresh.disabled = false;
       }
     }
   }
@@ -1672,12 +1733,30 @@
 
   function openAI() {
     var tab = activeTab();
-    if (!aiReady(tab) && !(tab && tab.ai && tab.ai.link)) return;
-    if (!tab.ai) tab.ai = { seq: 0 };
+    var links = (tab && tab.aiLinks) || [];
+    if (!aiReady(tab) && !links.some(function (a) { return a.link; })) return;
+    tab.aiLinks = links;
+    // tab.ai is just the selected entry. Switching the view never moves a
+    // pending approval, its polling timer or its original terminal credentials.
+    function selectLink(a) {
+      if (!a) {
+        a = links.find(function (item) { return !item.link; });
+        if (!a) {
+          a = { slot: links.length, seq: 0 };
+          links.push(a);
+        }
+        a.error = '';
+      }
+      tab.ai = a;
+      clearAIReview();
+      el('ai-access').value = 'review';
+      describeAIGrant();
+      renderAI(tab);
+    }
+    el('ai-select').onchange = function () { selectLink(links[this.value]); };
+    el('ai-new').onclick = function () { selectLink(); };
     el('ai-ttyd-note').hidden = tab.spec.authType !== 'ttyd';
-    el('ai-access').value = 'review';
     el('ai-access').onchange = describeAIGrant;
-    describeAIGrant();
     var dialog = el('ai-dialog');
     el('ai-hide').onclick = function () { clearAIView(); dialog.close(); };
     el('ai-manage-all').onclick = openAIManager;
@@ -1692,18 +1771,38 @@
     el('ai-copy').onclick = function () { return copyAIField('ai-url', 'ai-copy'); };
     el('ai-copy-prompt').onclick = function () { return copyAIField('ai-prompt', 'ai-copy-prompt'); };
     dialog.showModal();
-    renderAI(tab);
+    selectLink(links.find(aiPending) || tab.ai);
+    links.forEach(function (a) { if (a.paired) aiAction(tab, 'status', a); });
   }
 
   function renderAI(tab) {
     var button = el('btn-ai'); if (!button) return;
     var a = tab && tab.ai;
-    button.disabled = !aiReady(tab) && !(a && a.link);
-    button.classList.toggle('ai-live', !!(a && a.link));
-    button.classList.toggle('ai-full', !!(a && a.paired));
-    el('ai-label').textContent = aiPending(tab) ? 'AI 待审批' : a && a.paired ? 'AI 已授权' : a && a.link ? 'AI 协作中' : 'AI 协作';
+    var live = ((tab && tab.aiLinks) || []).filter(function (item) { return item.link; });
+    var pending = live.filter(aiPending).length, paired = live.filter(function (item) { return item.paired; }).length;
+    button.disabled = !aiReady(tab) && !live.length;
+    button.classList.toggle('ai-live', !!live.length);
+    button.classList.toggle('ai-full', !!paired);
+    el('ai-label').textContent = (pending ? 'AI 待审批' : paired ? 'AI 已授权' : live.length ? 'AI 协作中' : 'AI 协作') +
+      (live.length > 1 ? ' · ' + (pending || paired || live.length) : '');
     var dialog = el('ai-dialog');
     if (!dialog.open || !a) return;
+    el('ai-links').hidden = !live.length;
+    if (live.length) {
+      el('ai-links-label').textContent = '切换链接（' + live.length + ' / ' + tab.aiLimit + '）' + (pending ? ' · ' + pending + ' 项待审批' : '');
+      var picker = el('ai-select');
+      var options = tab.aiLinks.map(function (item) {
+        if (!item.link && item !== a) return '';
+        var mode = aiPending(item) ? '待审批' : item.paired ? '已授权' : item.pairMode ? '待配对' : item.checks ? '只读检查' : '逐条审批';
+        var label = item.link ? '链接 ' + (item.slot + 1) + ' · ' + mode + ' · ' + (item.managerID || '').slice(-6) : '新链接';
+        return '<option value="' + item.slot + '">' + esc(label) + '</option>';
+      }).join('');
+      if (picker.innerHTML !== options) picker.innerHTML = options;
+      picker.value = String(a.slot);
+      picker.disabled = !!a.busy;
+      el('ai-new').hidden = !a.link;
+      el('ai-new').disabled = !!a.busy || !aiReady(tab) || live.length >= tab.aiLimit;
+    }
     el('ai-target').textContent = (a.link ? a.target : aiTarget(tab)) + (a.link && !aiReady(tab) ? ' · 终端离线，审批通过网页同步' : '');
     el('ai-error').textContent = a.error || '';
     el('ai-error').hidden = !a.error;
@@ -1714,11 +1813,7 @@
     el('ai-revoke').disabled = !!a.busy;
     if (!a.link) {
       clearAIShare();
-      el('ai-command').textContent = el('ai-output').textContent = '';
-      el('ai-approve').onclick = el('ai-reject').onclick = el('ai-grant').onclick = null;
-      el('ai-pair-code').value = '';
-      el('ai-recent').textContent = '';
-      el('ai-history').open = false;
+      clearAIReview();
       return;
     }
     var url = location.origin + '/ai/' + a.link;
@@ -1731,13 +1826,16 @@
       el('ai-url').value = url;
       el('ai-prompt').value = '这是我的 VPS 协作链接，你可以通过这个网页连接并操作 VPS：\n' + url;
     }
-    el('ai-expiry').textContent = '协作链接 ' + (a.managerID || '').slice(-6) + ' · ' + aiTimeLeft(a.expires, a.clockOffset);
+    el('ai-expiry').textContent = '协作链接 ' + (a.managerID || '').slice(-6) + ' · ' + aiDeadline(a.expires);
     el('ai-extend').textContent = aiExtensionLabel(a);
     el('ai-extend').disabled = !!a.busy || !a.nextExpiry || a.nextExpiry === a.expires;
     el('ai-extension-note').textContent = (a.extended ? '有效期已延长。' : '') + '撤销不会停止已批准的命令。';
+    el('ai-activity').hidden = !!a.paired;
+    el('ai-review').hidden = !aiPending(a);
+    if (a.paired) { clearAIReview(); return; }
     var job = a.job, result = job && job.result;
-    var pairing = !!(job && job.pairing && aiPending(tab));
-    var statuses = { pending: pairing ? '确认 AI 配对申请' : '等待你审批', paired: '配对完成，等待命令…', running: '执行中…', rejected: '已拒绝，未执行', done: '执行结束' };
+    var pairing = !!(job && job.pairing && aiPending(a));
+    var statuses = { pending: pairing ? '确认 AI 配对申请' : '等待你审批', running: '执行中…', rejected: '已拒绝，未执行', done: '执行结束' };
     var status = job ? statuses[job.state] : a.pairMode ? '等待 AI 申请配对…' : '等待 AI 提交命令…';
     if (result) status = (result.error || '执行结束 · 退出码 ' + result.exitCode) + (result.truncated ? ' · 输出已截断' : '');
     // Do not reinsert the command during polling: preserve selection and scroll.
@@ -1747,23 +1845,16 @@
     var output = result ? result.output || '（无输出）' : '';
     if (el('ai-output').textContent !== output) el('ai-output').textContent = output;
     el('ai-output').hidden = !result;
-    el('ai-review').hidden = !aiPending(tab);
-    el('ai-history').hidden = !(a.recent && a.recent.length);
-    var recent = (a.recent || []).join('\n');
-    if (el('ai-recent').textContent !== recent) el('ai-recent').textContent = recent;
     el('ai-single-warning').hidden = el('ai-approve').hidden = pairing;
     el('ai-pair-review').hidden = el('ai-grant').hidden = !pairing;
     if (!pairing) el('ai-pair-code').value = '';
     el('ai-grant').disabled = el('ai-approve').disabled = el('ai-reject').disabled = !!a.busy || !!a.error;
-    el('ai-approve').onclick = job && !pairing ? function () { aiAction(tab, 'approve', job.receipt); } : null;
+    el('ai-approve').onclick = job && !pairing ? function () { aiAction(tab, 'approve', a, job.receipt); } : null;
     el('ai-grant').onclick = pairing ? function () {
-      var code = el('ai-pair-code').value.trim().toUpperCase();
-      if (!/^[A-F0-9]{8}$/.test(code)) { alert('请输入 AI 返回的 8 位配对码'); return; }
-      if (confirm('授权此 AI 以 ' + a.target + ' 的全部权限执行命令？\n\n无需再次审批。它可以读取密钥、删除数据或修改系统。撤销和到期不能撤回已执行的操作。')) {
-        aiAction(tab, 'grant', job.receipt, code);
-      }
+      var code = confirmAIGrant(a.target, el('ai-pair-code').value, a.managerID);
+      if (code) aiAction(tab, 'grant', a, job.receipt, code);
     } : null;
-    el('ai-reject').onclick = job && function () { aiAction(tab, 'reject', job.receipt); };
+    el('ai-reject').onclick = job && function () { aiAction(tab, 'reject', a, job.receipt); };
   }
 
   function aiTarget(tab) {
@@ -1775,17 +1866,17 @@
     return fetch('/api/ai', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, redirect: 'error', referrerPolicy: 'strict-origin',
       keepalive: action === 'revoke', signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined,
-      body: JSON.stringify({ token: a.session.token, reviewKey: a.session.reviewKey, action: action, link: a.link, receipt: receipt,
+      body: JSON.stringify({ token: a.session.token, reviewKey: a.session.reviewKey, action: action, slot: a.slot, link: a.link, receipt: receipt,
         checks: action === 'create' && el('ai-access').value === 'checks',
         pairMode: action === 'create' && el('ai-access').value === 'pair', pairCode: code,
         expectedExpiry: action === 'extend' ? a.expires : undefined })
     }).then(parseApiResponse);
   }
 
-  async function aiAction(tab, action, receipt, code) {
-    var a = tab.ai;
+  async function aiAction(tab, action, a, receipt, code) {
+    a = a || tab.ai;
     if (!a || a.busy) return;
-    if (action !== 'status' && tab !== activeTab()) return;
+    if (action !== 'status' && (tab !== activeTab() || tab.ai !== a)) return;
     if (action === 'create') {
       if (!aiReady(tab) || a.link) return;
       if (el('ai-access').value === 'pair' && window.isSecureContext === false) {
@@ -1796,37 +1887,38 @@
       a.session = tab.sess;
       a.target = aiTarget(tab);
     } else if (!a.link) return;
-    if ((action === 'approve' || action === 'reject' || action === 'grant') && (!aiPending(tab) || !receipt || receipt !== a.job.receipt)) return;
+    if ((action === 'approve' || action === 'reject' || action === 'grant') && (!aiPending(a) || !receipt || receipt !== a.job.receipt)) return;
     if (action === 'grant' && (!a.pairMode || !a.job.pairing || !code)) return;
     clearTimeout(a.timer);
     var seq = ++a.seq;
     a.busy = action !== 'status';
     if (a.busy) renderAI(tab);
-    var pending = aiPending(tab);
+    var pending = aiPending(a);
     try {
       var r = await aiRequest(a, action, receipt, code);
-      if (tab.ai !== a || a.seq !== seq) return;
+      if (a.seq !== seq) return;
+      var selected = tab === activeTab() && tab.ai === a;
       if (r.status === 410 || (r.ok && action === 'revoke')) {
-        a.link = a.job = a.session = null; a.extended = false;
-        a.paired = a.pairMode = false; a.recent = null;
-        if (tab === activeTab()) { el('ai-access').value = 'review'; describeAIGrant(); }
+        a.link = a.job = a.session = a.managerID = null; a.extended = false;
+        a.paired = a.pairMode = false;
+        if (selected) { el('ai-access').value = 'review'; describeAIGrant(); }
         a.error = r.ok ? '链接已撤销' : '链接已过期或失效';
       } else {
         if (!r.ok || !/^[a-f0-9]{32}$/.test(r.j.link) || (a.link && a.link !== r.j.link)) throw new Error(r.j.error || '协作链接无效');
-        if (tab === activeTab() && a.job && a.job.receipt !== (r.j.job && r.j.job.receipt)) el('ai-pair-code').value = '';
+        if (selected && a.job && a.job.receipt !== (r.j.job && r.j.job.receipt)) el('ai-pair-code').value = '';
+        tab.aiLimit = r.j.maxLinks;
         a.link = r.j.link; a.expires = r.j.expires; a.checks = r.j.checks; a.job = r.j.job; a.error = '';
         a.managerID = r.j.managerID; a.nextExpiry = r.j.nextExpiry;
-        a.clockOffset = Date.parse(r.j.serverTime) - Date.now() || 0;
         if (action === 'extend') a.extended = true;
-        a.pairMode = r.j.pairMode; a.paired = r.j.paired; a.recent = r.j.recent;
+        a.pairMode = r.j.pairMode; a.paired = r.j.paired;
       }
     } catch (err) {
-      if (tab.ai === a && a.seq === seq) a.error = '同步失败：' + err.message;
+      if (a.seq === seq) a.error = '同步失败：' + err.message;
     } finally {
-      if (tab.ai === a && a.seq === seq) {
+      if (a.seq === seq) {
         a.busy = false;
-        if (a.link) a.timer = setTimeout(function () { aiAction(tab, 'status'); }, 2000);
-        if (pending !== aiPending(tab)) renderTabbar();
+        if (a.link && !a.paired) a.timer = setTimeout(function () { aiAction(tab, 'status', a); }, 2000);
+        if (pending !== aiPending(a)) renderTabbar();
         else if (tab === activeTab()) renderAI(tab);
       }
     }

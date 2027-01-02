@@ -52,7 +52,7 @@ type Registry struct {
 	cfg          Config
 	mu           sync.RWMutex
 	m            map[string]*sshx.Session
-	assists      map[string]*aiLink // keyed by terminal token, guarded by mu
+	assists      map[string]*aiLease // keyed by terminal token, guarded by mu
 	done         chan struct{}
 	wg           sync.WaitGroup
 	shutdownOnce sync.Once
@@ -68,7 +68,7 @@ func NewRegistry(cfg Config) *Registry {
 	r := &Registry{
 		cfg:     cfg,
 		m:       make(map[string]*sshx.Session),
-		assists: make(map[string]*aiLink),
+		assists: make(map[string]*aiLease),
 		done:    make(chan struct{}),
 		slots:   make(chan struct{}, maxSessions),
 	}
@@ -106,6 +106,14 @@ func (r *Registry) Create(spec sshx.ConnSpec) (*sshx.Session, error) {
 	default:
 		r.m[s.Token] = s
 		r.mu.Unlock()
+		if s.Client != nil {
+			// A browser or PTY may leave a live AI lease behind. The loss of
+			// the underlying SSH transport invalidates every link on it.
+			go func() {
+				_ = s.Client.Wait()
+				r.Remove(s.Token)
+			}()
+		}
 		return s, nil
 	}
 }
@@ -114,7 +122,7 @@ func (r *Registry) Create(spec sshx.ConnSpec) (*sshx.Session, error) {
 func (r *Registry) Get(token string) (*sshx.Session, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	if link := r.assists[token]; link != nil && link.detached {
+	if lease := r.assists[token]; lease != nil && lease.detached {
 		return nil, false // the leased transport is not a resumable PTY
 	}
 	s, ok := r.m[token]
@@ -126,14 +134,13 @@ func (r *Registry) Remove(token string) {
 	r.release(token, false)
 }
 
-// Losing a browser WebSocket only ends the PTY. An explicitly issued AI
-// invitation leases the already verified SSH transport (and its quota slot)
-// until revocation or expiry. Ordinary terminals still release immediately.
+// Losing a browser WebSocket only ends the PTY while any AI invitation or
+// in-flight command needs the verified transport (and its single quota slot).
 func (r *Registry) release(token string, endPTY bool) {
 	r.mu.Lock()
 	s, ok := r.m[token]
-	if link := r.assists[token]; endPTY && ok && link != nil && (link.active() || link.running()) {
-		link.detached = true
+	if lease := r.assists[token]; endPTY && ok && lease != nil && lease.retainActive(time.Now()) {
+		lease.detached = true
 		r.mu.Unlock()
 		s.CloseTerminal()
 		return
@@ -183,14 +190,14 @@ func (r *Registry) reapAt(now time.Time) {
 	var stale []*sshx.Session
 	r.mu.Lock()
 	for t, s := range r.m {
-		link := r.assists[t]
-		leased := link != nil && (now.Before(link.expires) || link.running())
-		if link != nil && !leased {
+		lease := r.assists[t]
+		leased := lease != nil && lease.retainActive(now)
+		if lease != nil && !leased {
 			delete(r.assists, t)
 		}
 		// A lease outlives normal terminal idleness, never the SSH lifetime.
 		idle := s.IdleTimeout > 0 && s.IdleFor() >= s.IdleTimeout
-		orphan := link != nil && link.detached
+		orphan := lease != nil && lease.detached
 		if s.AwaitingAttach(now) || (!leased && (idle || orphan)) ||
 			(s.MaxLifetime > 0 && now.Sub(s.AliveStart()) >= s.MaxLifetime) {
 			// Drop the registration atomically with the expiry decision. A

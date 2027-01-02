@@ -20,6 +20,15 @@ function nodesFrom(path) {
 
 function workbench() {
   const nodes = nodesFrom('assets/index.html');
+  let list = '';
+  Object.defineProperty(nodes['ai-manager-list'], 'innerHTML', {
+    get() { return list; },
+    set(html) {
+      for (const [, id] of list.matchAll(/ id="([^"]+)"/g)) delete nodes[id];
+      list = html;
+      for (const [, id] of list.matchAll(/ id="([^"]+)"/g)) nodes[id] = { value: '' };
+    }
+  });
   nodes['btn-ai'] = { classList: { toggle() {} } };
   nodes['ai-label'] = {};
   const requests = [], copied = [], timers = new Map();
@@ -170,18 +179,19 @@ test('协作链接到期停止轮询并清除旧命令、链接和审批操作',
   assert.equal(tab.ai.session, null);
 });
 
-test('访客页仅显式提交一次，查询只用回执，输出按文本显示', async () => {
+test('网关未确认等待模式时，访客页按间隔查询，只用回执，输出按文本显示', async () => {
   const nodes = nodesFrom('assets/ai.html'), calls = [], timers = [];
   delete nodes.pair; // not rendered by the Go template in review mode
   const responses = [ { state: 'pending', receipt: 'r' }, { state: 'running', receipt: 'r' },
     { state: 'done', result: { exitCode: 0, output: '<script>example</script>', truncated: true } } ];
   const sb = {
     location: { pathname: '/ai/' + link }, document: { getElementById: id => nodes[id] },
-    setTimeout: fn => timers.push(fn),
+    setTimeout: (fn, delay) => { assert.equal(delay, 2000); timers.push(fn); },
     fetch: async (path, opts) => {
       assert.equal(path, '/ai/' + link); assert.equal(opts.method, 'POST');
+      assert.equal(opts.headers.Prefer, 'wait=5');
       calls.push(JSON.parse(opts.body));
-      return { ok: true, json: async () => responses.shift() };
+      return { ok: true, headers: new Headers(), json: async () => responses.shift() };
     }
   };
   vm.runInNewContext(guest, sb);
@@ -197,8 +207,8 @@ test('访客页仅显式提交一次，查询只用回执，输出按文本显�
   assert.equal(nodes.submit.disabled, false);
 });
 
-test('完整权限必须显式选择、核对本次回执并二次确认，授权后显示权限和最近命令', async () => {
-  const { sb, nodes, tab, requests } = workbench();
+test('完整权限必须显式选择并二次确认，配对后停止轮询，重新打开时只核对一次授权', async () => {
+  const { sb, nodes, tab, requests, timers } = workbench();
   sb.openAI();
   nodes['ai-access'].value = 'pair';
   nodes['ai-access'].onchange();
@@ -208,6 +218,7 @@ test('完整权限必须显式选择、核对本次回执并二次确认，授�
   await sb.aiAction(tab, 'create');
   assert.equal(requests[0].req.pairMode, true);
   assert.equal(requests[0].req.checks, false);
+  assert.equal(timers.size, 1);
   assert.equal(nodes['ai-approve'].hidden, true);
   assert.equal(nodes['ai-approve'].onclick, null);
   assert.equal(nodes['ai-grant'].hidden, false);
@@ -229,23 +240,91 @@ test('完整权限必须显式选择、核对本次回执并二次确认，授�
   assert.equal(nodes['ai-pair-code'].value, '');
   assert.equal(nodes['ai-review'].hidden, true);
   assert.match(nodes['ai-label'].textContent, /已授权/);
-  sb.reply = () => ({ link, expires: expiry, pairMode: true, paired: true, recent: ['pwd', 'echo <script>'] });
-  await sb.aiAction(tab, 'status');
-  assert.equal(nodes['ai-recent'].textContent, 'pwd\necho <script>');
-  assert.equal(nodes['ai-history'].hidden, false);
+  assert.equal(nodes['ai-activity'].hidden, true);
+  assert.equal(nodes['ai-status'].textContent, '');
+  assert.equal(nodes['ai-history'], undefined);
+  assert.equal(timers.size, 0);
+  sb.window.dispatchEvent(new Event('online')); await tick();
+  assert.equal(requests.length, 2);
+  sb.reply = () => ({ link, expires: expiry, pairMode: true, paired: true });
+  nodes['ai-hide'].onclick(); sb.openAI(); await tick();
+  assert.deepEqual(requests.map(r => r.req.action), ['create', 'grant', 'status']);
+  assert.equal(timers.size, 0);
+  assert.equal(nodes['ai-command'].textContent, '');
+  assert.equal(nodes['ai-output'].textContent, '');
   await sb.aiAction(tab, 'revoke');
-  assert.equal(nodes['ai-recent'].textContent, '');
   assert.equal(nodes['ai-access'].value, 'review');
   assert.equal(tab.ai.paired, false);
 });
 
-test('访客配对只在初次响应获得密钥，页面只展示配对码，后续命令携带密钥但回执查询不携带', async () => {
+test('同一终端的两个 AI 可分别复制、轮询、配对和撤销，切换链接不会串用配对码', async () => {
+  const { sb, nodes, tab, requests, timers, copied } = workbench();
+  const links = [link, 'b'.repeat(32)].map((url, i) => ({
+    link: url, expires: expiry, maxLinks: 2, pairMode: true, managerID: 'manager-00000' + i,
+    job: { receipt: 'pair-' + i, state: 'pending', pairing: true }
+  }));
+  sb.reply = req => {
+    const row = links[req.slot];
+    if (req.action === 'grant') { row.paired = true; delete row.job; }
+    return row;
+  };
+  sb.openAI();
+  nodes['ai-access'].value = 'pair';
+  await sb.aiAction(tab, 'create');
+  await nodes['ai-copy'].onclick();
+  const [pollFirst] = timers.keys();
+  nodes['ai-pair-code'].value = 'AB12';
+  nodes['ai-new'].onclick();
+  assert.equal(nodes['ai-access'].value, 'review');
+  assert.equal(nodes['ai-url'].value, '');
+  assert.equal(nodes['ai-pair-code'].value, '');
+  nodes['ai-access'].value = 'pair';
+  await sb.aiAction(tab, 'create');
+  await nodes['ai-copy'].onclick();
+  assert.deepEqual(copied, links.map(row => 'https://gateway.test/ai/' + row.link));
+  assert.deepEqual(requests.map(r => [r.req.token, r.req.slot, r.req.pairMode]), [['old-session', 0, true], ['old-session', 1, true]]);
+  assert.equal(timers.size, 2);
+  assert.match(nodes['ai-links-label'].textContent, /2 项待审批/);
+  assert.equal(nodes['ai-new'].disabled, true);
+
+  nodes['ai-pair-code'].value = 'BBBB1234';
+  links[0].job.receipt = 'replacement';
+  pollFirst(); await tick();
+  assert.equal(requests.at(-1).req.link, links[0].link);
+  assert.equal(nodes['ai-url'].value, copied[1]);
+  assert.equal(nodes['ai-pair-code'].value, 'BBBB1234');
+  sb.confirm = () => true;
+  nodes['ai-grant'].onclick(); await tick();
+  assert.equal(timers.size, 1);
+  assert.equal(nodes['ai-review'].hidden, true);
+  assert.match(nodes['ai-label'].textContent, /待审批/);
+  nodes['ai-select'].value = '0'; nodes['ai-select'].onchange();
+  assert.equal(nodes['ai-pair-code'].value, '');
+  nodes['ai-pair-code'].value = 'AAAA1234';
+  nodes['ai-grant'].onclick(); await tick();
+  assert.deepEqual(requests.filter(r => r.req.action === 'grant').map(({ req }) => [req.slot, req.link, req.receipt, req.pairCode]), [
+    [1, links[1].link, 'pair-1', 'BBBB1234'], [0, links[0].link, 'replacement', 'AAAA1234']
+  ]);
+  assert.equal(timers.size, 0);
+  await sb.aiAction(tab, 'revoke');
+  assert.equal(requests.at(-1).req.link, links[0].link);
+  nodes['ai-select'].value = '1'; nodes['ai-select'].onchange();
+  assert.equal(nodes['ai-url'].value, copied[1]);
+  assert.match(nodes['ai-mode'].textContent, /已授权/);
+  assert.equal(nodes['ai-new'].disabled, false);
+  nodes['ai-new'].onclick();
+  assert.equal(tab.ai.slot, 0);
+});
+
+test('配对后短命令一次请求即可连续执行，长命令仅用回执等待，不重发命令或密钥', async () => {
   const nodes = nodesFrom('assets/ai.html'), calls = [], timers = [];
+  let grant;
   const responses = [
     { state: 'pending', pairing: true, receipt: 'r1', pairCode: '0123BEEF', clientKey: 'client-only-secret' },
     { state: 'pending', pairing: true, receipt: 'r1' },
-    { state: 'paired', pairing: true, receipt: 'r1' },
-    { state: 'running', receipt: 'r2' },
+    new Promise(resolve => { grant = resolve; }),
+    { state: 'done', receipt: 'r2', result: { output: '/home/test', exitCode: 0 } },
+    { state: 'running', receipt: 'r3' },
     { state: 'done', result: { output: 'example', exitCode: 0 } }
   ];
   nodes.proposal.hidden = true;
@@ -254,23 +333,28 @@ test('访客配对只在初次响应获得密钥，页面只展示配对码，�
     setTimeout: fn => timers.push(fn),
     fetch: async (path, opts) => {
       assert.equal(path, '/ai/' + link);
+      assert.equal(opts.headers.Prefer, 'wait=5');
       calls.push(JSON.parse(opts.body));
-      return { ok: true, json: async () => responses.shift() };
+      return { ok: true, headers: new Headers({ 'Preference-Applied': 'wait=5' }), json: async () => responses.shift() };
     }
   });
   nodes.command.value = 'pwd';
   nodes.proposal.dispatchEvent(new Event('submit'));
   assert.equal(calls.length, 0);
   nodes.pair.dispatchEvent(new Event('click')); await tick();
-  await timers.shift()();
   assert.match(nodes['pair-code'].textContent, /0123BEEF/);
   for (const node of Object.values(nodes)) assert.doesNotMatch(node.textContent + node.value, /client-only-secret/);
-  await timers.shift()();
+  grant({ state: 'paired', pairing: true, receipt: 'r1' }); await tick();
   assert.equal(nodes.proposal.hidden, false);
   assert.equal(nodes['pair-code'].textContent, '');
   nodes.proposal.dispatchEvent(new Event('submit')); await tick();
-  await timers.shift()();
-  assert.deepEqual(calls, [ {pair:'request'}, {receipt:'r1'}, {receipt:'r1'}, {command:'pwd',clientKey:'client-only-secret'}, {receipt:'r2'} ]);
+  assert.equal(nodes.result.textContent, '/home/test');
+  assert.equal(nodes.submit.disabled, false);
+  nodes.command.value = 'long-command';
+  nodes.proposal.dispatchEvent(new Event('submit')); await tick();
+  assert.deepEqual(calls, [ {pair:'request'}, {receipt:'r1'}, {receipt:'r1'}, {command:'pwd',clientKey:'client-only-secret'},
+    {command:'long-command',clientKey:'client-only-secret'}, {receipt:'r3'} ]);
+  assert.equal(timers.length, 0);
   assert.equal(nodes.result.textContent, 'example');
 });
 
@@ -286,7 +370,6 @@ test('续期保留原到期时间精度；重开首页无需终端凭据即可�
   assert.equal(requests.at(-1).req.action,'extend');
   assert.equal(nodes['ai-extend'].disabled,true);
   const fresh = workbench(); fresh.sb.state.tabs = [];
-  fresh.nodes['ai-add-0'] = {}; fresh.nodes['ai-end-0'] = {};
   const row = {id:'row001',target:'test@example.test:22',mode:'review',expires:end,nextExpiry:next};
   fresh.sb.reply = req => ({links:req.action === 'revoke' ? [] : [row]});
   fresh.sb.openAIManager(); await tick();
@@ -295,8 +378,79 @@ test('续期保留原到期时间精度；重开首页无需终端凭据即可�
   fresh.sb.confirm = () => true;
   fresh.nodes['ai-add-0'].onclick(); await tick();
   assert.deepEqual(fresh.requests.at(-1).req,{id:'row001',action:'extend',expectedExpiry:end});
+  assert.match(fresh.nodes['ai-manager-note'].textContent,/已延长/);
   fresh.nodes['ai-end-0'].onclick(); await tick();
   assert.deepEqual(fresh.requests.at(-1).req,{id:'row001',action:'revoke'});
   assert.match(fresh.nodes['ai-manager-note'].textContent,/已撤销/);
   fresh.nodes['ai-manager'].close(); assert.equal(fresh.timers.size,0);
+});
+
+test('授权管理打开时加载一次，手动刷新保留配对码，核对目标后才授权', async () => {
+  const { sb, nodes, requests, timers } = workbench();
+  sb.state.tabs = [];
+  const row = { id: 'lease01', target: 'test@example.test:22', expires: expiry, mode: '等待 AI 申请配对' };
+  sb.reply = () => ({ links: [row] });
+  sb.openAIManager(); await tick();
+  assert.equal(timers.size, 0);
+  row.pending = { pairing: true, receipt: 'pair-1' };
+  sb.window.dispatchEvent(new Event('online')); await tick();
+  assert.equal(requests.length, 1);
+  assert.equal(nodes['ai-code-0'], undefined);
+  nodes['ai-manager-refresh'].onclick(); await tick();
+  assert.equal(requests.length, 2);
+  assert.equal(timers.size, 0);
+  const input = nodes['ai-code-0'];
+  input.value = 'ab';
+  nodes['ai-manager-refresh'].onclick(); await tick();
+  assert.equal(nodes['ai-code-0'], input);
+  sb.reply = () => ({ links: [{ ...row, id: 'lease02', pending: { pairing: true, receipt: 'pair-2' } }, row] });
+  nodes['ai-manager-refresh'].onclick(); await tick();
+  assert.equal(nodes['ai-code-0'].value, '');
+  assert.equal(nodes['ai-code-1'].value, 'ab');
+  assert.match(nodes['ai-manager-note'].textContent, /2 项待审批/);
+  assert.equal(nodes['ai-approve-0'], undefined);
+  let warning;
+  sb.alert = msg => { warning = msg; };
+  nodes['ai-grant-1'].onclick();
+  assert.match(warning, /8 位配对码/);
+  nodes['ai-code-1'].value = 'abcd1234';
+  sb.confirm = () => false;
+  nodes['ai-grant-1'].onclick();
+  assert.ok(requests.every(r => r.req.action === 'list'));
+  sb.confirm = msg => { assert.ok(msg.includes(row.target)); assert.match(msg, /全部权限/); return true; };
+  sb.reply = () => ({ status: 409, error: '配对码不匹配，未授权' });
+  nodes['ai-grant-1'].onclick(); await tick();
+  assert.match(nodes['ai-manager-note'].textContent, /配对码不匹配/);
+  nodes['ai-code-1'].value = 'abcd5678';
+  sb.reply = () => ({ links: [{ ...row, mode: '已授权', pending: undefined }] });
+  nodes['ai-grant-1'].onclick(); await tick();
+  assert.deepEqual(requests.at(-1), { path: '/api/ai/manage', req: {
+    action: 'grant', id: row.id, receipt: 'pair-1', pairCode: 'ABCD5678'
+  } });
+  assert.equal(nodes['ai-code-0'], undefined);
+  assert.match(nodes['ai-manager-list'].innerHTML, /已授权/);
+  assert.equal(timers.size, 0);
+});
+
+test('授权管理逐条审批按链接及回执提交，不执行命令中的 HTML，迟到的手动刷新不覆盖审批结果', async () => {
+  const { sb, nodes, requests } = workbench();
+  sb.state.tabs = [];
+  const rows = ['one', 'two'].map(id => ({ id, target: 'test@example.test:22', mode: '逐条审批', expires: expiry,
+    pending: { receipt: 'job-' + id, command: 'echo </pre><script> ' + id } }));
+  sb.reply = () => ({ links: rows });
+  sb.openAIManager(); await tick();
+  assert.match(nodes['ai-manager-list'].innerHTML, /echo &lt;\/pre&gt;&lt;script&gt; two/);
+  assert.equal(nodes['ai-grant-1'], undefined);
+  let release;
+  sb.reply = () => new Promise(resolve => { release = resolve; });
+  nodes['ai-manager-refresh'].onclick();
+  sb.reply = req => ({ links: rows.map(row => row.id === req.id ? { ...row, pending: undefined } : row) });
+  nodes['ai-approve-1'].onclick(); await tick();
+  assert.deepEqual(requests.at(-1).req, { action: 'approve', id: 'two', receipt: 'job-two' });
+  release({ links: rows }); await tick();
+  assert.equal(nodes['ai-approve-1'], undefined);
+  sb.reply = () => ({ links: [] });
+  nodes['ai-reject-0'].onclick(); await tick();
+  assert.deepEqual(requests.at(-1).req, { action: 'reject', id: 'one', receipt: 'job-one' });
+  assert.match(nodes['ai-manager-note'].textContent, /已拒绝/);
 });

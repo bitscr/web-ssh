@@ -13,7 +13,7 @@ function homeSandbox(conns) {
   const toolEnd = APP.indexOf('function uid()', toolStart);
   const iconStart = APP.indexOf('function uiIcon(name) {');
   const iconEnd = APP.indexOf('// ---------- 渲染 ----------', iconStart);
-  const homeStart = APP.indexOf('function connListHtml(query) {');
+  const homeStart = APP.indexOf('function renderHome() {');
   const homeEnd = APP.indexOf('function bindHomeForm() {', homeStart);
   vm.runInContext(APP.slice(toolStart, toolEnd) + APP.slice(iconStart, iconEnd) + APP.slice(homeStart, homeEnd), sandbox);
   return sandbox;
@@ -82,6 +82,31 @@ test('[首页] 快速连接保留现有全部字段和认证切换入口', () =>
   assert.match(html, /<details class="connection-options">/);
 });
 
+test('[首页] 两个协议入口切换快速连接并聚焦对应地址，导航入口保留当前协议', () => {
+  const s = homeSandbox([]);
+  const noop = () => {};
+  const clicks = {};
+  let focus;
+  const nodes = {
+    'quick-connect': { scrollIntoView: noop },
+    'h-protocol-ttyd': { checked: false, click() { this.checked = true; } },
+    'h-protocol-ssh': { click() { nodes['h-protocol-ttyd'].checked = false; } },
+    'h-host': { focus() { focus = 'h-host'; } },
+    'h-ttyd-url': { focus() { focus = 'h-ttyd-url'; } }
+  };
+  Object.assign(s, {
+    app: {}, loadConns: () => [], closeAllTabs: noop, closeFtp: noop, openAIManager: noop,
+    importLocalData: noop, exportLocalData: noop, bindConnList: noop, bindHomeForm: noop, enhancePasswordFields: noop,
+    el: id => nodes[id] || { addEventListener(event, fn) { if (event === 'click') clicks[id] = fn; } }
+  });
+  s.renderHome();
+  for (const [id, address] of [['btn-ttyd', 'h-ttyd-url'], ['nav-quick', 'h-ttyd-url'], ['btn-ssh', 'h-host']]) {
+    focus = null;
+    clicks[id]();
+    assert.equal(focus, address);
+  }
+});
+
 test('[连接方式] 快速连接和编辑器并排显示 SSH 与 ttyd，并按当前协议切换字段', () => {
   const s = homeSandbox([]);
   for (const prefix of ['h', 'f']) {
@@ -108,7 +133,7 @@ test('[连接方式] 快速连接和编辑器并排显示 SSH 与 ttyd，并按�
       assert.equal(nodes[prefix + '-ttyd-fields'].hidden, !active);
       assert.equal(nodes[prefix + '-ssh-fields'].hidden, active);
       if (prefix === 'h') {
-        assert.equal(nodes['h-connect-label'].textContent, active ? '连接 ttyd' : '连接服务器');
+        assert.equal(nodes['h-connect-label'].textContent, active ? '连接 ttyd' : '连接 SSH');
         assert.match(nodes['h-security'].textContent, active ? /核对目标网址/ : /勾选.*保存/);
       }
     }

@@ -13,6 +13,7 @@
   // Keep the client capability only in this page's closure, never in the DOM.
   var clientKey = '', paired = false;
   var receipt = '';
+  var preference = 'wait=5';
 
   function clearPairCode() {
     if (code) { code.textContent = ''; code.hidden = true; }
@@ -26,7 +27,7 @@
       else if (pair && !paired) payload = { pair: 'request' };
       else payload = { command: command.value, clientKey: clientKey || undefined };
       var response = await fetch(location.pathname, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        method: 'POST', headers: { 'Content-Type': 'application/json', Prefer: preference },
         referrerPolicy: 'strict-origin', redirect: 'error',
         signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined,
         body: JSON.stringify(payload)
@@ -53,7 +54,10 @@
         } else {
           progress.textContent = job.state === 'pending' ? '等待终端所有者批准…' : '已批准，正在执行…';
         }
-        setTimeout(request, 2000);
+        // The gateway waits for a change on the receipt. If a proxy strips
+        // the preference, fall back to polling rather than a tight loop.
+        if (response.headers.get('Preference-Applied') === preference) request();
+        else setTimeout(request, 2000);
         return;
       } else if (job.state === 'paired' && pair && clientKey) {
         receipt = ''; paired = true;
@@ -96,7 +100,7 @@
     submit.disabled = command.disabled = true;
     output.hidden = true;
     output.textContent = '';
-    progress.textContent = '正在提交…';
+    progress.textContent = paired ? '正在执行…' : '正在提交…';
     request();
   });
 })();

@@ -23,7 +23,7 @@
   --shadow-lg: 0 20px 64px rgba(0,0,0,.35);
   --hairline: #262b30;
 }
-.home-app, .ai-guest, #editor-screen, #ai-manager, #ai-dialog, .workbench-app .topbar {
+.home-app, .ai-guest, #editor-screen, #ai-manager, #ai-dialog {
   color-scheme: light;
   --bg: #f4f6fa;
   --panel: #fff;
@@ -65,7 +65,7 @@ button { touch-action: manipulation; }
   flex: 0 0 auto;
   display: flex; align-items: center; gap: 10px;
   min-height: 60px; padding: 12px 20px;
-  background: linear-gradient(105deg, #e2f1ff, #fcfdff 52%, #fff4eb); border-bottom: 1px solid var(--hairline);
+  background: inherit; border-bottom: 1px solid var(--hairline);
 }
 .topbar .spacer { flex: 1; }
 .btn {
@@ -832,13 +832,13 @@ select option { background: var(--panel); color: var(--text); }
 }
 
 
-/* 浅色顶栏与蓝色活动标签衔接，保留终端和工具面板的深色对比度。 */
+/* 工作台顶栏与终端共用底色。 */
 .workbench-app { background: #11161b; }
 .workbench-brand { display: inline-flex; align-items: center; gap: 7px; margin-left: 6px; font-size: 16px; font-weight: 700; letter-spacing: -.6px; }
-.workbench-brand > .ui-icon { color: white; background: var(--text); border-radius: 7px; width: 26px; height: 25px; flex-basis: 26px; padding: 3px; }
-.workbench-app .topbar .btn { background: transparent; border-color: transparent; color: #425269; border-radius: 22px; }
-.workbench-app .topbar .btn:hover { background: white; border-color: var(--border); color: var(--accent); }
-.workbench-app .topbar #btn-newtab { background: var(--text); color: white; }
+.workbench-brand > .ui-icon { color: var(--accent); background: var(--panel3); border-radius: 7px; width: 26px; height: 25px; flex-basis: 26px; padding: 3px; }
+.workbench-app .topbar .btn { background: transparent; border-color: transparent; border-radius: 22px; }
+.workbench-app .topbar .btn:hover { background: var(--panel3); border-color: var(--border-strong); color: var(--accent); }
+.workbench-app .topbar #btn-newtab { background: var(--accent-soft); color: var(--accent); }
 .cmd-pane { border-left: 1px solid var(--border); border-right: 0; }
 .cmd-pane-head { min-height: 49px; padding: 10px 12px; }
 .term-statusbar { font-size: 10px; }
@@ -924,11 +924,11 @@ dialog::backdrop { background: rgba(27,40,64,.28); backdrop-filter: blur(4px); }
 #ai-dialog p, #ai-manager p, .ai-guest p { color: var(--muted); font-size: 13px; line-height: 1.75; margin: 12px 0 18px; }
 #ai-dialog #ai-target, .ai-kicker { font: 600 13px/1.6 monospace; color: var(--accent); margin-bottom: 0; }
 #ai-dialog .btn { flex-shrink: 0; }
-#ai-dialog #ai-url, .ai-guest #command { min-width: 0; font: 13px/1.6 monospace; }
-#ai-dialog #ai-url { flex: 1; }
+#ai-dialog #ai-url, .ai-guest #command { font: 13px/1.6 monospace; }
+#ai-dialog #ai-url, #ai-dialog #ai-select { flex: 1; min-width: 0; }
 #ai-prompt { display: block; margin-top: 6px; font-family: inherit; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
 #ai-dialog section, .ai-guest section { border-top: 1px solid var(--border); margin-top: 20px; padding-top: 18px; }
-#ai-dialog pre, .ai-guest pre {
+#ai-dialog pre, #ai-manager pre, .ai-guest pre {
   border: 1px solid var(--border); border-radius: 7px; background: var(--bg); padding: 12px;
   white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.75 monospace;
   direction: ltr; unicode-bidi: isolate; font-variant-ligatures: none;
@@ -936,16 +936,15 @@ dialog::backdrop { background: rgba(27,40,64,.28); backdrop-filter: blur(4px); }
 #ai-output, .ai-guest pre { max-height: 32vh; overflow: auto; }
 #ai-dialog #ai-review p, #ai-dialog #ai-error { color: var(--warn); }
 #ai-dialog #ai-access-hint.ai-full, #ai-dialog #ai-mode.ai-full, .workbench-app .topbar #btn-ai.ai-full { color: var(--warn); }
-#ai-dialog #ai-pair-code, .ai-guest #pair-code { letter-spacing: .15em; font: 600 18px/1.5 monospace; text-transform: uppercase; }
-#ai-dialog #ai-history { margin-top: 16px; color: var(--muted); font-size: 13px; }
-#ai-dialog #ai-history summary { cursor: pointer; }
-#ai-dialog #ai-recent { max-height: 25vh; overflow: auto; }
-#ai-dialog #ai-review .ai-row { justify-content: flex-end; }
+#ai-dialog #ai-pair-code, #ai-manager .ai-manager-review input, .ai-guest #pair-code { letter-spacing: .15em; font: 600 18px/1.5 monospace; text-transform: uppercase; }
+#ai-dialog #ai-review .ai-row, #ai-manager .ai-manager-review .ai-row { justify-content: flex-end; }
 .ai-deadline, #ai-manager-note { font-size: 12px; color: var(--muted); }
 .ai-deadline { margin: 9px 0 0; }
 #ai-manager-list article { margin-top: 14px; padding: 15px; background: var(--bg); border-radius: 9px; border: 1px solid var(--border); }
 #ai-manager-list .ai-row { margin-top: 14px; }
 #ai-manager-list strong { color: var(--accent); }
+.ai-manager-review { margin-top: 14px; padding: 14px; border-radius: 8px; background: var(--panel); }
+#ai-manager .ai-manager-review p { margin: 8px 0; color: var(--warn); }
 #ai-manager .btn { flex-shrink: 0; }
 body.ai-guest { background: linear-gradient(#a3d7ff, #ebf5ff 43%, #ffebdb 78%, white) fixed; height: auto; min-height: 100%; padding: clamp(16px, 7vh, 80px) 0; }
 .ai-guest main { margin: auto; width: min(650px, 94vw); }
